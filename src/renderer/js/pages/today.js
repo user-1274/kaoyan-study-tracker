@@ -119,6 +119,9 @@ App.pages = App.pages || {};
         </div>
 
         <div class="hero-actions">${buttons}</div>
+        ${isViewingToday() && !isRun && s.status === 'pending' && Number(s.actual_seconds || 0) === 0 && (s.category === 'exam' || s.category === 'final') && (App.state.settings || {}).auto_start_timer !== false
+          ? `<div class="text-muted mt-8" style="font-size:0.8rem">⏱ 已开启到点自动计时：到达 ${ui().esc(s.planned_start || '计划')} 时间若未手动开始，将自动开始计时（手动暂停/结束后不再自动开始）</div>`
+          : ''}
       </div>
     `;
   }

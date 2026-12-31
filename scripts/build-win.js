@@ -82,8 +82,9 @@ if (mode !== 'dir') {
   let notes = '';
   try {
     const cl = fs.readFileSync(path.join(cwd, 'CHANGELOG.md'), 'utf8');
-    const m = cl.match(/##\s*([^\n]+)\n([\s\S]*?)(?=\n##\s|$)/);
-    if (m) notes = m[2].trim();
+    const verEsc = String(pkg.version).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = cl.match(new RegExp('(?:^|\\n)##\\s*\\[?v?' + verEsc + '\\]?[^\\n]*\\n([\\s\\S]*?)(?=\\n##\\s|$)'));
+    if (m) notes = m[1].trim();
   } catch (_) {}
 
   manifest.version = pkg.version;

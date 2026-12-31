@@ -820,6 +820,37 @@ function startHeartbeat() {
         sendToRenderer('app:data-changed', { reason: 'new-day' });
         updateTrayMenu();
       }
+      // 到点自动开始计时（学习类区块；手动暂停/结束/正在计时其它区块时不触发）
+      try {
+        const autoStarted = timerSvc.evaluateAutoStart(db, now);
+        if (autoStarted) {
+          afterDataMutation();
+          const fireKey = `auto-start:${today}:${autoStarted.id}`;
+          const title = `已自动开始计时：${autoStarted.block_name}`;
+          const body = `到达 ${autoStarted.planned_start} 计划学习时间，已自动开始计时。如需暂停或结束可点击首页按钮。`;
+          db.run(
+            'INSERT OR IGNORE INTO reminder_log (fire_key, title, body, kind, date, fired_at) VALUES (?, ?, ?, ?, ?, ?)',
+            [fireKey, title, body, 'auto-start', today, tu.nowISO(now)]
+          );
+          // 首次插入（changes > 0）才发横幅与声音，防止任何情况下重复提醒
+          if (db.db.getRowsModified() > 0) {
+            dispatchReminder({
+              id: Date.now(),
+              fireKey,
+              kind: 'auto-start',
+              title,
+              body,
+              date: today,
+              sessionId: autoStarted.id,
+              ts: now,
+              firedAt: now,
+            });
+          }
+        }
+      } catch (autoErr) {
+        console.error('[auto-start] error:', autoErr);
+      }
+
       // 每秒运行提醒引擎
       const events = reminderSvc.evaluateReminders(db, now);
       for (const ev of events) dispatchReminder(ev);

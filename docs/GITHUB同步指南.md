@@ -72,3 +72,22 @@
 ## 四、关于「GitHub 在线自动下载更新」的诚实提醒
 - 如果你的电脑网络能正常访问 GitHub 及 Release 下载 CDN：在「设置 → 软件更新」切到「GitHub Releases 仓库」（仓库地址已由同步脚本自动写入默认值）就能在线检查并下载更新。
 - 在**当前这台电脑目前的网络代理规则下**，GitHub Release 文件下载 CDN 被拦截，因此**本机日常迭代请使用默认的「本地文件夹更新源」**——它是全自动检测新构建产物的，离线可用、速度更快；如果切到 GitHub 源下载失败，更新页上有醒目的「切回本地目录更新源并检查」一键恢复按钮。
+
+---
+
+## 六、首次同步已完成（2026-12-31 实测）
+
+你的仓库已经建好并完成首次同步：
+- **私有仓库**：https://github.com/user-1274/kaoyan-study-tracker
+- **v1.1.0 Release（安装包下载页）**：https://github.com/user-1274/kaoyan-study-tracker/releases/tag/v1.1.0
+- 仓库内已包含全部源码与交接文档（87 个文件）；Release 下已上传安装版 exe、便携版 exe 和更新清单 `latest.yml` / `latest.json`。
+- 登录凭证未写入任何长期文件（临时令牌文件已在核验后删除）。以后如果你还想用 `gh` 命令行，可自己运行 `gh auth login` 登录。
+
+### 以后改了代码想再同步一次
+在项目目录打开 PowerShell（`GH_TOKEN` 用一个有 `repo` 权限的令牌；若 `gh auth login` 登录的账号令牌权限齐全也可省略第一行）：
+```powershell
+$env:GH_TOKEN="你的 GitHub Token"
+npm run github:sync                  # 同步源码 + 打包并发布新版本 Release
+npm run github:sync -- --skip-release # 只同步源码，不发 Release
+```
+同步脚本内置 Python（OpenSSL）网络通道，已规避本机 curl 的 TLS 兼容问题，可重复运行。

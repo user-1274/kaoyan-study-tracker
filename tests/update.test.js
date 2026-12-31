@@ -167,8 +167,13 @@ test('GitHub 同步脚本辅助函数：blob sha 一致性、Token 脱敏、参�
   assert.equal(opts.isPublic, true);
   assert.equal(opts.repo, 'foo/bar');
   assert.equal(opts.skipRelease, true);
-  const notes = gh.extractNotesForVersion(require('fs').readFileSync(path.join(__dirname, '..', 'CHANGELOG.md'), 'utf8'), '1.1.0');
+  const clText = require('fs').readFileSync(path.join(__dirname, '..', 'CHANGELOG.md'), 'utf8');
+  const notes = gh.extractNotesForVersion(clText, '1.1.0');
   assert.ok(notes.includes('视频笔记'));
+  assert.ok(!notes.includes('1.2.0'), '不应混入其它版本段落');
+  const notes12 = gh.extractNotesForVersion(clText, '1.2.0');
+  assert.ok(notes12.includes('自动开始计时'));
+  assert.ok(!notes12.includes('Cherry-pick-不存在'), '格式正常');
 });
 
 test('UpdaterManager 状态机：发现新版本 -> 本地包校验就绪 -> 忽略版本（不执行安装）', async () => {

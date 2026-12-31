@@ -133,6 +133,7 @@ const DEFAULT_SETTINGS = {
   sound_type: 'chime', // chime | bell | piano | beep
   volume: 0.7, // 0 ~ 1
   allow_fullscreen: true, // 全屏时仍弹窗
+  auto_start_timer: true, // 到达学习区块计划开始时间自动开始计时
   dnd_enabled: false, // 免打扰时段
   dnd_start: '23:50',
   dnd_end: '08:00',

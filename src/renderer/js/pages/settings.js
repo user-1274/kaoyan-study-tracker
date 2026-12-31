@@ -310,6 +310,11 @@ App.pages = App.pages || {};
 
       <div class="grid-2">
         <div class="card">
+          <h3 class="card-title mb-12">计时自动化</h3>
+          ${switchRow('auto_start_timer', '到点自动开始计时（推荐开启）', '到达学习类区块（如英语、408、数学、期末复习）的计划时间且尚未开始时，自动开始计时，无需手动点「开始」。吃饭/休息/复盘不自动计时。保护规则：你手动暂停、结束、跳过或补录过该区块后不会再次自动开始；当前已有区块在计时也不会被打断。', s.auto_start_timer !== false)}
+        </div>
+
+        <div class="card">
           <h3 class="card-title mb-12">通知与提醒方式</h3>
           ${switchRow('notify_system', '发送系统桌面通知（推荐开启）', 'Windows 右下角原生通知，最小化到托盘/切后台也能收到，不遮挡正在看的窗口。', s.notify_system)}
           ${switchRow('notify_banner', '显示应用内横幅', '在程序窗口右上角显示非阻塞提醒条，自动消失。', s.notify_banner)}

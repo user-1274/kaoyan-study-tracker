@@ -65,5 +65,15 @@
     "视频笔记本地转写在其它电脑首次使用需 Python 3.10+ 或一键安装组件（当前电脑已预装）；离线 ASR 对公式符号/口音仍有少量识别误差，支持逐字稿修正后重总结",
     "视频笔记 AI 总结需用户自备 API Key 且点击时联网发送当前文字稿文本（本地整理与提示词包方式不联网）",
     "未做云同步、在线更新、图片错题附件、桌面迷你悬浮窗与全局快捷键（后两项在 HANDOFF.md 第 7 节给了实现切入点）"
-  ]
+  ],
+  "github": {
+    "synced": true,
+    "syncedAt": "2026-12-31",
+    "repo": "user-1274/kaoyan-study-tracker",
+    "private": true,
+    "url": "https://github.com/user-1274/kaoyan-study-tracker",
+    "releaseUrl": "https://github.com/user-1274/kaoyan-study-tracker/releases/tag/v1.1.0",
+    "remoteCommit": "58d7f0650c1f",
+    "verified": "4 release assets byte-identical and commit verified via API; plaintext token temp file removed"
+  }
 }

@@ -39,12 +39,14 @@ function gitBlobSha(buf) {
 
 function extractNotesForVersion(changelogText, version) {
   const text = String(changelogText || '');
-  const m = text.match(/##\s*([^\n]+)\n([\s\S]*?)(?=\n##\s|$)/);
-  return m ? m[2].trim() : `考研学习进度助手 v${version} 自动构建版本。`;
+  const escaped = String(version || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('(?:^|\\n)##\\s*\\[?v?' + escaped + '\\]?[^\\n]*\\n([\\s\\S]*?)(?=\\n##\\s|$)');
+  const m = text.match(re);
+  return m ? m[1].trim() : `考研学习进度助手 v${version} 自动构建版本。`;
 }
 
 function parseArgs(argv) {
-  const opts = { isPublic: false, skipRelease: false, repo: '', name: 'kaoyan-study-tracker', version: PKG.version };
+  const opts = { isPublic: true, skipRelease: false, repo: '', name: 'kaoyan-study-tracker', version: PKG.version };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--public') opts.isPublic = true;

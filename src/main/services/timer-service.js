@@ -162,6 +162,58 @@ function getDaySessionsSafe(db, date, nowMs) {
   return blocksService.getDaySessions(db, date, nowMs, false);
 }
 
+/**
+ * 到点自动开始计时（供主进程每秒心跳调用；纯函数便于单元测试）。
+ * 安全规则：
+ * 1. 受设置项 auto_start_timer 控制（默认开启；显式为 false 时关闭）。
+ * 2. 只对学习类区块（category 为 exam / final）生效；吃饭、休息、复盘（life）不自动计时。
+ * 3. 只自动开始「从未开始过」的区块：status === 'pending' 且未在计时且 actual_seconds === 0。
+ *    —— 手动暂停（paused）、结束（completed/overtime）、跳过（skipped）、补录过时长的一律不再自动开始。
+ * 4. 若当前已有任何区块正在计时（timer_running_since 非空），绝不抢占、不切换。
+ * 5. 触发时间窗口：当前时间落在 [planned_start, planned_start + plan_minutes*60) 内（无时长默认 30 分钟窗口）；
+ *    若时间重叠，选「计划开始时间最晚（最接近现在）」的那个学习区块。
+ * @returns {object|null} 成功启动后的会话对象，未触发返回 null
+ */
+function evaluateAutoStart(db, nowMs = Date.now()) {
+  const settings = db.getAllSettings ? db.getAllSettings() : {};
+  if (settings.auto_start_timer === false || settings.auto_start_timer === 0 || settings.auto_start_timer === 'false') {
+    return null;
+  }
+  // 已有正在计时的区块：不抢占
+  if (getRunningSession(db)) return null;
+
+  const { todayStr } = require('../time-utils');
+  const today = todayStr(nowMs);
+  ensureDay(db, today, nowMs);
+  const rows = db.all('SELECT * FROM study_sessions WHERE date = ?', [today]);
+
+  const d = new Date(nowMs);
+  const nowSec = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  const toSec = (hhmm) => {
+    const [h, m] = String(hhmm).split(':').map(Number);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return NaN;
+    return h * 3600 + m * 60;
+  };
+
+  const candidates = rows.filter((s) => {
+    if (s.category !== 'exam' && s.category !== 'final') return false;
+    if (s.status !== 'pending') return false;
+    if (s.timer_running_since !== null && s.timer_running_since !== undefined) return false;
+    if (Number(s.actual_seconds || 0) !== 0) return false;
+    if (!s.planned_start) return false;
+    const st = toSec(s.planned_start);
+    if (!Number.isFinite(st)) return false;
+    const en = Math.min(86400, st + (s.plan_minutes ? Number(s.plan_minutes) * 60 : 1800));
+    return nowSec >= st && nowSec < en;
+  });
+
+  if (!candidates.length) return null;
+  // 计划开始时间最晚（离当前时刻最近）的优先
+  candidates.sort((a, b) => toSec(b.planned_start) - toSec(a.planned_start));
+  const chosen = candidates[0];
+  return startTimer(db, chosen.id, nowMs, 'end');
+}
+
 module.exports = {
   startTimer,
   pauseTimer,
@@ -172,4 +224,5 @@ module.exports = {
   getRunningSession,
   pickCurrentSession,
   getDayAndTimerState,
+  evaluateAutoStart,
 };

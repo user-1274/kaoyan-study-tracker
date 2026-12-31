@@ -422,3 +422,19 @@ cat "$SMOKE_DIR/smoke-report.json"
 ### 10.5 测试与安全约束（重要）
 - `npm test` 目前共 **25 个测试**（新增 `tests/update.test.js` 7 个：版本比较、JSON/YML 解析、本地清单与目录扫描、本地 HTTP 服务真实 curl 下载与 SHA-256 防篡改、PowerShell `[scriptblock]::Create` **仅静态解析 AST 不执行**、github-api-sync 纯函数、UpdaterManager 状态机含「绝不触发安装」断言）。
 - Electron 冒烟测试（12 项断言）包含「软件更新页」真实 UI 检查：造虚拟 `9.9.9` 临时目录清单 → `updateCheck` → 验证页面显示 v9.9.9 与侧边栏按钮变绿 → 恢复默认设置并清理临时目录，**全程不运行任何安装器**。以后修改测试时严禁在自动化测试里执行真实 NSIS `/S` 安装或便携替换脚本，以免篡改开发机系统安装状态。
+
+### 10.6 GitHub 首次同步实测记录与后续维护（2026-12-31 15:40 更新）
+- **已完成首次真实推送（实测成功并独立 API 核验通过）**：
+  - 仓库：`https://github.com/user-1274/kaoyan-study-tracker`（**私有** `private=true`，默认分支 `main`）。
+  - 已推送远端提交：`58d7f0650c1f...`（87 个文件，排除 `node_modules`/`dist` 等）。
+  - Release：`v1.1.0`（https://github.com/user-1274/kaoyan-study-tracker/releases/tag/v1.1.0 ，非草稿正式版），含 4 个附件且字节数与本地完全一致：`kaoyan-tracker-setup-1.1.0.exe`(113,413,343B)、`kaoyan-tracker-portable-1.1.0.exe`(99,779,818B)、`latest.yml`、`latest.json`。
+  - `src/main/build-info.json` 的 `githubRepo` 已写为 `user-1274/kaoyan-study-tracker`，`package.json` 的 `build.publish` 也已指向该仓库。
+- **本机授权与网络三大实证结论（后续 agent 接手必看）**：
+  1. `gh auth login` 的 device flow 在本机**不能用 curl/Schannel**，但 **`urllib`（Python OpenSSL）显式走系统代理 `http://127.0.0.1:7897`** 可 100% 正常访问 `github.com/login/device/code` 与 `github.com/login/oauth/access_token`；而验证 token / 访问 `api.github.com` 与 `uploads.github.com` 走环境变量默认代理 `HTTPS_PROXY` 正常。浏览器本身能正常打开 `github.com` 网页并完成授权（本次由用户本人点 Authorize 成功，GitHub 用户名 `user-1274`）。
+  2. **`gh auth login --with-token` 在 gh 2.108 会因 scope 校验失败**：OAuth device flow 申请的 `repo` scope 被 gh 拒绝（`missing required scope 'read:org'`）。不影响我们自己的 `github-api-sync.js`（它只需要 `repo` scope）；若要同步，直接把 token 通过环境变量 `GH_TOKEN` 传给 `npm run github:sync` 即可（脚本优先读 `GH_TOKEN`）。**严禁在交付前遗留明文 token 临时文件**（本次临时文件已在核验后删除）。
+  3. **Windows 自带 `curl.exe`（Schannel）经代理访问 GitHub 间歇报 `curl (43) A libcurl function was given a bad argument`**：根本原因是 Schannel TLS 重协商 bug。因此 `scripts/github-api-sync.js` **已弃用 curl 子进程**，改为通过常驻子进程 **`scripts/py-http-bridge.py`**（Python `urllib` + OpenSSL，stdin/stdout 按行 JSON 协议，支持按 id 并发复用、`uploadFile` 直接传文件路径上传大附件）发送全部 API 请求。实测上传 108MB + 95MB 两个 exe 各仅需约 12 秒。
+  4. **GitHub 零提交空仓库的两个坑**：查询 `git/ref/heads/main` 返回 `409 Git Repository is empty`（已在 `requestAllow404` 中特判）；且空仓库直接 `POST /git/blobs` 也返回 409——必须先用 **Contents API** `PUT /contents/README.md` 创建首个初始提交激活仓库，再走增量 Trees/Commits API（已实现于 `github-api-sync.js`）。
+- **以后发布新版本并同步到 GitHub 的流程**：
+  1. 修改 `package.json` 的 `version` 并在 `CHANGELOG.md` 顶部添加对应版本说明，运行 `npm run dist`（重新生成 exe 与 `latest.json`/`latest.yml`，并更新 `build-info.json` 中的 `githubRepo`）。
+  2. 本地 `git add -A && git commit`。
+  3. 终端设置 `GH_TOKEN`（或已有带 `read:org`+`repo` 权限的 `gh auth login` 登录态）后运行 `npm run github:sync`（默认私有，加 `-- --public` 可改公开，加 `-- --skip-release` 只同步源码不发 Release）。脚本基于远端最新 commit 的 tree 做增量比对，未变更文件自动跳过，同名旧 Release 附件先删后传，幂等可重跑。
