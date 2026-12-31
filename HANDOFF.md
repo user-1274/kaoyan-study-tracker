@@ -438,3 +438,74 @@ cat "$SMOKE_DIR/smoke-report.json"
   1. 修改 `package.json` 的 `version` 并在 `CHANGELOG.md` 顶部添加对应版本说明，运行 `npm run dist`（重新生成 exe 与 `latest.json`/`latest.yml`，并更新 `build-info.json` 中的 `githubRepo`）。
   2. 本地 `git add -A && git commit`。
   3. 终端设置 `GH_TOKEN`（或已有带 `read:org`+`repo` 权限的 `gh auth login` 登录态）后运行 `npm run github:sync`（默认私有，加 `-- --public` 可改公开，加 `-- --skip-release` 只同步源码不发 Release）。脚本基于远端最新 commit 的 tree 做增量比对，未变更文件自动跳过，同名旧 Release 附件先删后传，幂等可重跑。
+
+### 10.7 v1.2.0：仓库公开化与「到点自动开始计时」（2026-12-31 16:00 更新）
+- **GitHub 仓库已改为公开**：`user-1274/kaoyan-study-tracker` 已 PATCH 为 `private=false, visibility=public`，并经**不带任何 Token 的匿名 API 请求**验证仓库与 Release 可公开读取、4 个附件字节数与本地一致。`github-api-sync.js` 的默认 `isPublic` 已改为 `true`（如需私有传 `--private`）。`build-info.json` 中 `githubRepo` 为 `user-1274/kaoyan-study-tracker`，软件更新切「GitHub Releases」源无需 Token 即可检查公开 Release（但本机网络下载 github.com Release 附件仍可能被拦，默认本地源最稳）。
+- **到点自动开始计时（版本已升至 1.2.0）**：
+  - 默认设置 `auto_start_timer: true`（defaults.js）；设置 UI 在「设置 → 提醒与免打扰」顶部「计时自动化」卡片；今日页未开始学习区块按钮下方有小字提示。
+  - 核心纯函数：`timer-service.js#evaluateAutoStart(db, nowMs)`，主进程 `startHeartbeat` 每秒调用一次；成功后调 `afterDataMutation()`（刷托盘+发 `app:data-changed` 软刷新首页）、向 `reminder_log` `INSERT OR IGNORE`（fire_key = `auto-start:<date>:<sessionId>`）并仅在 `getRowsModified() > 0` 时调 `dispatchReminder`（kind=`auto-start`，走 DND 判定、播音与右上角横幅、记入通知抽屉）。
+  - 规则红线（改动前必读）：仅 `category` 为 `exam`/`final`；仅 `status === pending` 且 `timer_running_since` 为空且 `actual_seconds === 0`（因此手动暂停 paused、结束 completed/overtime、跳过 skipped、补录过时长、已完成的区块**永不自动重启**）；若 `getRunningSession(db)` 非空（已有其它区块在跑）**不抢占**；窗口为 `[planned_start, planned_start + plan_minutes*60)`（无时长默认 30 分钟），重叠时取计划开始最晚者。
+  - 单元测试 `tests/auto-start.test.js` 6 个场景覆盖上述全部规则；全套单元测试 **31/31 通过**。同时修复了 `extractNotesForVersion` 未使用 `version` 参数只取首段的隐藏 bug（github-api-sync.js 与 build-win.js 两处均已按精确版本号匹配提取）。
+  - 1.2.0 已打包并通过打包后 exe 冒烟测试；`dist/latest.json`/`latest.yml` 指向 1.2.0；GitHub 公开 Release `v1.2.0` 已发布并核验。
+
+---
+
+## 11. 视频转录笔记模块 v3 完整版交接（v1.3.0，按《视频转录笔记模块-开发提示词》升级）
+
+> 用户提供了新的模块开发提示词（原件备份于 `docs/原始开发提示词-视频转录笔记模块.md`，方案文档在 `docs/视频转录模块-技术方案与里程碑.md`），并按提示词要求先输出方案经用户确认后开发。用户确认的三项决策：
+> ① 在现有视频笔记模块上平滑升级、不丢数据、一次做完 M1~M5（说话人分离 diarization 按提示词允许列二期）；
+> ② 本地大模型**只接标准 OpenAI 兼容接口**（如 Ollama 的 `http://127.0.0.1:11434/v1`、LM Studio、vLLM 等），**不做 Ollama 运行时安装/拉取模型管理逻辑**；
+> ③ 在线视频以 **B 站公开免费视频为主**实测。
+
+### 11.1 数据库 Schema v3（`user_version = 3`，`database.js` 迁移数组支持 `fn(dbApi)` 函数迁移）
+- **迁移红线**：`fn` 内用 `PRAGMA table_info(video_notes)` 检查列存在后再 `ALTER TABLE ADD COLUMN`（幂等）；所有 v3 新列**允许 NULL 且带 DEFAULT**，不可设 NOT NULL。
+- **备份兼容修复（重要）**：`backup-service.js` 的 `importJSONData` 已改为**每行只插入该 row 对象中实际存在的列**（`Object.prototype.hasOwnProperty.call` 过滤），缺失新列由 SQLite 填 DEFAULT——因此 v1/v2 导出的 JSON 备份可以直接恢复到 v3 不报错！修改此函数时不要退回固定全列 `cols` 插入 `null` 的旧写法。
+- `video_notes` 新增列：`source_type, source_url, file_size, thumbnail_path, preview_path, language, engine, srt_path, tags(JSON数组), folder_name, study_session_id, word_count, is_edited, template_id, playback_pos, draft_markdown, deleted_at(软删除), task_meta(JSON), resume_from_sec(转写断点秒), device_used`。（注意原表时长字段名是 `duration_seconds`，模型字段是 `model_size`，原表已存在勿重复添加。）
+- 新增三表：
+  - `note_tasks`：`task_type(download/transcribe/summary)`, `status`, `progress`, `speed_text`, `processed_sec`, `checkpoint_json`(长文 map 阶段已完成块结果数组), `retry_count`, `error`, `started_at`, `finished_at` 等。`backup-service` 恢复时会将其中运行态任务置为 `'paused'`，同时把 `video_notes` 中运行态任务置为 `'paused'` 防止假运行。
+  - `note_templates`：`name, prompt, is_default, subject, is_builtin`（首次空表自动 seed 4 套内置模板；用户删除后不自动复活，弹窗内有「恢复内置默认模板」按钮主动 seed）。
+  - `watched_folders`：`path UNIQUE, recursive, watch_enabled, last_scanned_at`。
+- `TABLE_COLUMNS`（含 `video_notes` 全部新列与 3 张新表）已加入 `backup-service.js`，`factoryReset` 同步清理 `note_tasks`。敏感设置键 `SENSITIVE_SETTINGS_KEYS` 新增 `local_llm_api_key`。
+
+### 11.2 核心文件与职责（新增/大改）
+- `src/main/local-library-service.js`（纯 Node，可单测）：目录递归扫描（跳过 `.git`/隐藏目录/`$RECYCLE.BIN`，最多深 8 层）、缓存文件 `<userData>/tools/library-cache.json`（与 `watched_folders` 表配合）、实时 `statSync` 检测文件丢失标红 `missing`、合并每个文件最近一条 `video_notes` 状态、`fs.watch(folder, { recursive })` 文件夹监听（1.5s 去抖，新文件自动写缓存并回调前端 `library-files-added`，**绝不自动创建转写任务**）。`closeAllWatchers()` 在退出/更新重启时调用。
+- `src/main/media_probe.py`（**已加入 `asarUnpack: src/main/*.py`**）：
+  - `probe` 模式：用 PyAV 批量读时长/编码/宽高，并用 **`mjpeg` CodecContext + `yuvj420p` + 显式 `time_base=Fraction(1,25)` 和 `pts=0`** 生成缩略图 JPEG（无需 Pillow）。**PyAV 18 坑：帧对象没有 `.type` 属性**，必须用 `isinstance(frame, av.VideoFrame)` / `av.AudioFrame` 判断！
+  - `transcode` 模式：把 HEVC/MKV/FLV 等浏览器放不了的视频转码为预览 MP4（`mpeg4` + `aac`，用 `AudioResampler(format="fltp")` 重采样并手动累加连续 `pts` 与 `time_base` 保证音画同步），输出到 `<userData>/preview-cache/`，不修改原文件。
+- `main.js` 的 `pumpProbeQueue()`：在后台分批（每批 25 个）spawn `media_probe.py` 读取 JSON 结果 → `librarySvc.applyProbeResults` 写缓存 → 推送 `video-notes:event` `{ type: 'library-probed' }` 给前端刷新表格（不重建搜索框 DOM）。
+- `src/main/download_manager.py` + `src/main/download-manager.js`（yt-dlp 集成）：
+  - **yt-dlp 安装**：装进现有 `asr-venv`（PyPI 官方包，仅 3.1MB 零依赖，`installYtDlp` 用 Python `urllib` 从腾讯云 PyPI 镜像或官方下载 wheel + zip 校验 + 离线 pip 安装）。本机已预装 `yt-dlp 2026.12.12`。
+  - **为什么不用 `yt-dlp` 的 `bestvideo+bestaudio` 合并表达式（实测踩坑铁律）**：B 站现代视频几乎全是 DASH 分离流（无单文件 `best` 格式，直接报 `Requested format is not available`）；而当表达式含 `+` 时 **yt-dlp 在下载前强制预检外部 `ffmpeg.exe`，没有就直接报错中止（`merging of multiple formats but ffmpeg is not installed`）**！
+    - **解决方案**：`download_manager.py` 先 `extract_info(download=False)` 拿 `formats`，优先选「单文件含音轨」直接一次下载；若是 DASH，**分两次调用 yt-dlp 分别用纯单流 `format_id` 下载视频流和音频流（绝不含 `+`，不触发 ffmpeg 预检，均支持 `.part` 断点续传）**，再用 PyAV `merge_with_pyav` **无损封装合并（只复制 packet 不重编码，零点几秒完成）** 输出 `_merged.mp4` 并清理分离临时文件。合并失败自动回退音频流转写，保证转录任务不失败。
+  - `DownloadManager`：解析信息（`parseInfo`）、下载队列（默认最多 2 并发）、实时 `download-progress` 事件（进度/速度 MB/s/剩余时间）、取消（保留 `.part`）、重试（`retry_count+1` 且断点续传）、错误分类中文可读提示（need_login / paid_or_vip / unsupported / network / disk / format）。`download_complete` 后写 `video_path` 并调 `onDownloaded(noteId)` → 主进程自动调 `asrManager.enqueueTranscription(noteId)`。
+  - **临时文件自动清理安全铁律**（`cleanTempFileIfNeeded`）：必须同时满足 `source_type === 'url'`、`task_meta.is_temp_download === true`（或全局 `online_auto_clean_temp` 开启）**且文件绝对路径位于 `<userData>/downloads/` 目录内**才允许 `unlinkSync`！绝不删除用户本地非下载目录的任何视频文件（单测已覆盖三种越权场景断言）。
+- `src/main/asr_manager.js`（并发队列与断点保护）：
+  - `activeTasks: Map<noteId, task>`（每任务独立 `task.child`），`concurrency` 读 `transcribe_concurrency`（默认 1，1~4）。
+  - 状态机：`pending/queued/downloading/extracting/transcribing/summarizing/transcribed/paused/done/error/cancelled`。`ACTIVE_STATUSES` 不含 `paused`。
+  - 暂停（`pauseTask`）：标记 `task.paused=true` 并 `kill()` 子进程，`runTranscriptionTask` 收尾分支把已实时落库的 segments 保留、写 `resume_from_sec = max(segment.end)`、`status='paused'`、释放并发槽并 `pumpQueue()`。
+  - 断点继续（`resumeTask` → `enqueueTranscription({resume:true})`）：过滤保留 `seg.end <= resumeSec+0.3` 的旧片段，runner 从 `--start resumeSec` 用 **PyAV seek（`container.seek(int((start-4)/stream.time_base), stream=stream)`）+ `AudioResampler(format="flt", rate=16000)` 流式解码切片**（不整片载入内存，断点秒开），新返回 segment 过滤 `end <= resumeSec + 0.3` 去重叠（**全新转写时 filterThreshold = -1 一个都不过滤**，保证 `test-asr-e2e.js` 的 `segments.length === segEvents.length` 严格相等断言通过）。
+  - `markInterruptedOnStartup` 升级：重启后把 `'transcribing'` 状态按已落盘最大 `end` 写 `resume_from_sec` 并置 `'paused'`（不再丢弃进度）。
+- `src/main/services/ai-summary-service.js`（新增流式引擎）：
+  - 保留原有 `callChatCompletion`（`fetchImpl` 可注入）与 `summarizeWithAI` 原签名不动以兼容旧测试；新增 `streamChatCompletion`（用 Node `http`/`https` 模块 `agent:false` 请求，支持 SSE `data:` 与 Ollama 原生 JSON Lines 自动解析，`signal` AbortSignal 立即 abort）。
+  - **Node 流式读取踩坑铁律（单测卡死教训）**：`req.destroy()` 不带参数时**只触发 `aborted`/`close` 事件而不触发 `error`**！因此 `finishStreamError` 必须同时绑定到 `req.on('error')`、`res.on('error')`、`res.on('aborted')`、`res.on('close'(!res.complete))`，并在 `onAbort()` / 超时回调里**同步立即调用 `finishStreamError`** 让 Promise 立即 reject（带 `err.aborted` 与 `err.partialText`）。另外**非 2xx 分支 `res.on('end')` 里必须 `clearTimeout(timer)` 和移除 signal 监听**，否则默认 10 分钟 timeout 定时器会让 Node 进程无法退出！
+  - `summarizeStreaming`：支持 `mode: 'local_llm'`（读 `local_llm_base_url/model/api_key`，`allowEmptyKey=true`）与 `mode: 'cloud_ai'`；支持 `compressedOnly`（本地压缩摘要稿替代全文外发）；**长文 map-reduce 的 `onCheckpoint` 每完成一块立即写 `note_tasks.checkpoint_json`**，`resumeCheckpoints` 传入时跳过已完成块（单测用真实本地 HTTP server 验证过故障重试绝不重发已完成块）；**单章节模式**（`sectionMarkdownTarget`）用 `pickTranscriptForSection` 只挑选章节内时间戳窗口（±20s）相关文稿发送（时间窗口内片段少时绝不回退全文！单测验证过），返回后用 `replaceMarkdownSection` 局部替换（传标题行或整段文本均可匹配）。
+- `src/main/services/note-template-service.js`：内置 4 套模板（默认 7 节精讲 + 408 版 + 数学二版 + 快速一页纸版），默认 7 节标题为「一、一句话总结 / 二、本节核心知识点 / 三、按时间顺序的要点提纲 / 四、例题 / 算法 / 公式 / 代码片段 / 五、易错点与容易混淆的概念 / 六、待复习问题或自测题（1. 编号列表 + `### 参考答案` 小节分开） / 七、考研科目关联标签（末尾 `关联标签：tag1, tag2` 行供自动写回 `note.tags`）」。
+
+### 11.3 前端工作台与 DOM 契约（`src/renderer/js/pages/videos.js`）
+- 视图模式：`view = 'home'`（主页三 Tab：`local` 本地视频 / `online` 在线视频 / `library` 笔记库）与 `view = 'detail'`（左右分栏详情工作台）。`App.state.vnSelectedId` 有值时 `mount` 自动进入 detail 并渲染该笔记；置 null 回 home。
+- **保留给自动化测试的 DOM 契约**：详情根容器 `<div class="vn3-workbench" data-vn-id="...">` 带 `data-vn-id`；Markdown 预览容器 `id="vn-md-preview"`；时间戳按钮 `.ts-chip[data-seek-sec]`；左侧播放器容器 `#vn3-player-holder` 与 `<video id="vn3-player">`；右侧视图按钮 `[data-vn3-dtab="note|transcript|subtitle"]`；文稿行 `.seg-row[data-seg-start]`。冒烟测试依赖这些选择器，后续改前端时不要删改这些 id/class！
+- 防输入被冲掉：textarea 自动保存草稿（`saveVideoDraft` 防抖 800ms 直接更新 `note_markdown` 与 `word_count`，`is_edited=1`）；收到 `note-progress` 只局部更新进度条 DOM；`isStreaming` 时笔记区渲染 `#vn3-stream-box` 用 `textContent` 更新（防 XSS 无卡顿），完成后一次性 `renderMarkdown`；文稿列表超过 400 条自动窗口化渲染（当前播放位置前后 150~200 条）防长视频卡顿。
+- 合规二次确认：UI 弹窗确认后传 `confirmed: true`；后端 `performStreamingSummary` 强制校验：云端模式未传 `confirmed: true` 直接抛错拒绝；`local_llm` 若用户把 URL 配成了非本机/局域网地址也强制要求 `confirmed`。后台自动任务（`auto_summary='ai'`）遇到云端模式**绝不自动上传**，先生成本地离线稿保底并提示用户手动确认精修。
+
+### 11.4 验收与测试记录（v1.3.0）
+- **单元测试 `npm test`：45/45 全部通过**（原 31 + 新增 `tests/stream-ai.test.js` 5 个流式/中止/checkpoint/单章节/模板测试 + `tests/library-export.test.js` 9 个扫描/监听/导出/迁移/回收站/考研集成/PDF mock/安全红线测试）。
+- **真实集成脚本（不进 npm test，需本机预装环境，供后续回归运行）**：
+  - `node scripts/test-asr-e2e.js`：AsrManager 全新转写真实 MP4 集成测试 ✅
+  - `node scripts/test-pause-resume-e2e.js`：合成 164s 长视频测试「识别到 3 段（52.1s）→ 暂停保留 → 1 秒内不自动重启 → 从断点续转完成共 12 段、无重复无遗漏」✅
+- **B 站在线视频真实全链路实测通过**：公开免费视频 `https://www.bilibili.com/video/BV1zZ4y1Y7Uc/`（《二叉树的遍历》，时长 469 秒），解析清晰度（1080/720/480/360）→ 分步下载 480p 视频流 + 音频流 → PyAV 无损合并 23.64MB MP4 → 自动入转写队列 → 完整转写出 202 段中文讲稿 → 生成 7 节笔记 → 自动清理临时 MP4 且文稿/笔记完整保留，全程 **59 秒**完成。
+- **Electron 冒烟测试 `npm run smoke`：21 项断言全部通过**（原 12 + 新增 v3 检查：模板 ≥4、目录递归扫描 3 个文件、三入口 Tab 与合规提示、播放器容器与导出控件、时间点 chip 与章节下拉、三视图切换、队列并发接口、**真实 MP4 播放器元数据加载（82.4s）**、**点击文稿行使视频跳转到 5.00s 播放**）。截图见 `docs/screenshots/06b`~`06e`。
+
+### 11.5 已知限制与二期候选
+- 说话人分离（diarization）：按提示词允许列二期，未做（需要 pyannote 等额外模型与较重依赖）。
+- 本地大模型接口只提供 OpenAI 兼容客户端（需用户自己已安装运行 Ollama/LM Studio 等），未内置 Ollama 运行时安装器（按用户确认的选择）。
+- 部分在线平台对无 Cookie 匿名下载有风控（B 站偶发 412、YouTube 需登录等），遇到时 `classify_error` 会给出中文原因并引导用户使用「本地视频」导入；程序按合规原则不内置 Cookie 绕过。

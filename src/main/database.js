@@ -13,7 +13,7 @@ const initSqlJs = require('sql.js');
 const { DEFAULT_SETTINGS, buildDefaultBlocks, buildDefaultPhases } = require('./defaults');
 const { nowISO } = require('./time-utils');
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const MIGRATIONS = [
   {
@@ -164,6 +164,80 @@ const MIGRATIONS = [
       `CREATE INDEX IF NOT EXISTS idx_video_notes_created ON video_notes(created_at DESC)`,
     ],
   },
+  {
+    version: 3,
+    // 使用函数迁移，通过 PRAGMA table_info 幂等检查列是否存在，安全升级已上线 v2 的表
+    statements: [
+      `CREATE TABLE IF NOT EXISTS note_tasks (
+        id TEXT PRIMARY KEY,
+        video_note_id TEXT NOT NULL,
+        task_type TEXT NOT NULL DEFAULT 'transcribe',
+        status TEXT NOT NULL DEFAULT 'queued',
+        progress REAL NOT NULL DEFAULT 0,
+        speed_text TEXT DEFAULT '',
+        processed_sec REAL NOT NULL DEFAULT 0,
+        checkpoint_json TEXT DEFAULT '[]',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        error TEXT DEFAULT '',
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_note_tasks_note ON note_tasks(video_note_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_note_tasks_status ON note_tasks(status)`,
+      `CREATE TABLE IF NOT EXISTS note_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        subject TEXT NOT NULL DEFAULT '',
+        is_builtin INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS watched_folders (
+        id TEXT PRIMARY KEY,
+        path TEXT NOT NULL UNIQUE,
+        recursive INTEGER NOT NULL DEFAULT 1,
+        watch_enabled INTEGER NOT NULL DEFAULT 0,
+        last_scanned_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+    ],
+    fn: (dbApi) => {
+      // 为 video_notes 补充扩展列（允许 NULL 并设默认值，兼容旧 JSON 备份恢复）
+      const existingCols = new Set(dbApi.all('PRAGMA table_info(video_notes)').map((r) => r.name));
+      const addCols = [
+        ['source_type', "TEXT DEFAULT 'local'"],
+        ['source_url', "TEXT DEFAULT ''"],
+        ['file_size', 'INTEGER DEFAULT 0'],
+        ['thumbnail_path', "TEXT DEFAULT ''"],
+        ['preview_path', "TEXT DEFAULT ''"],
+        ['language', "TEXT DEFAULT 'zh'"],
+        ['engine', "TEXT DEFAULT 'faster-whisper'"],
+        ['srt_path', "TEXT DEFAULT ''"],
+        ['tags', "TEXT DEFAULT '[]'"],
+        ['folder_name', "TEXT DEFAULT ''"],
+        ['study_session_id', 'TEXT'],
+        ['word_count', 'INTEGER DEFAULT 0'],
+        ['is_edited', 'INTEGER DEFAULT 0'],
+        ['template_id', "TEXT DEFAULT ''"],
+        ['playback_pos', 'REAL DEFAULT 0'],
+        ['draft_markdown', "TEXT DEFAULT ''"],
+        ['deleted_at', 'TEXT'],
+        ['task_meta', "TEXT DEFAULT '{}'"],
+        ['resume_from_sec', 'REAL DEFAULT 0'],
+        ['device_used', "TEXT DEFAULT ''"],
+      ];
+      for (const [col, def] of addCols) {
+        if (!existingCols.has(col)) {
+          dbApi.db.run(`ALTER TABLE video_notes ADD COLUMN ${col} ${def}`);
+        }
+      }
+    },
+  },
 ];
 
 function safeParseJSON(text, fallback) {
@@ -254,7 +328,8 @@ class Database {
     for (const m of MIGRATIONS) {
       if (m.version > version) {
         this.transaction(() => {
-          for (const sql of m.statements) this.db.run(sql);
+          for (const sql of (m.statements || [])) this.db.run(sql);
+          if (typeof m.fn === 'function') m.fn(this);
           this.db.run(`PRAGMA user_version = ${m.version}`);
         });
       }

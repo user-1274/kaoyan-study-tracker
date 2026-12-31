@@ -17,9 +17,11 @@ const ai = require('./services/ai-summary-service');
 const { downloadAndInstall } = require('./fetch-asr-wheels');
 
 const MODEL_SPECS = {
-  tiny: { label: 'tiny（极速预览）', approxMB: 75, hint: '最快，适合先测试流程；中文专业词错误较多' },
-  base: { label: 'base（均衡推荐）', approxMB: 145, hint: '速度与准确率均衡，日常网课推荐' },
-  small: { label: 'small（高准确率）', approxMB: 460, hint: '中文更准、专业术语识别更好，耗时约多 1 倍' },
+  tiny: { label: 'tiny（极速预览）', approxMB: 78, hint: '最快，适合先测试流程；中文专业词错误较多' },
+  base: { label: 'base（均衡推荐）', approxMB: 148, hint: '速度与准确率均衡，本机已预装推荐' },
+  small: { label: 'small（高准确率推荐）', approxMB: 488, hint: '中文术语更准，CPU 转写速度约为 base 的一半，准确率提升明显' },
+  medium: { label: 'medium（专业级精度）', approxMB: 1530, hint: '准确率高，模型约 1.5GB，纯 CPU 转写耗时较长（建议高配或多核 CPU）' },
+  'large-v3': { label: 'large-v3（最高精度）', approxMB: 3090, hint: '最高准确率，模型约 3GB，无独立显卡时 CPU 转写较慢' },
 };
 
 const PIP_MIRRORS = [
@@ -47,7 +49,11 @@ class AsrManager {
     this.onNotify = onNotify || (() => {});
 
     this.queue = [];
-    this.current = null; // { noteId, child, cancelled, segments }
+    this.current = null; // 兼容保留：指向第一个正在执行的任务对象
+    this.activeTasks = new Map(); // noteId -> task 对象（支持并发）
+    this.queueOpts = new Map(); // noteId -> { resume, forceFresh }
+    this.streamJobs = new Map(); // noteId -> { abortController, taskRowId }
+    this.modelDownloads = new Map(); // modelSize -> { running, child, progress, percent, downloadedMB, approxMB, error }
     this.install = null; // { running: true, child, logs: [] }
     this.pyCheckCache = null;
     this.pyCheckCacheAt = 0;
@@ -364,71 +370,183 @@ class AsrManager {
     }
   }
 
-  enqueueTranscription(noteId) {
+  /* ================= 并发队列 / 暂停继续 / 断点保护（v3） ================= */
+
+  getConcurrency() {
+    const s = this.db.getAllSettings();
+    const n = Number(s.transcribe_concurrency || 1);
+    return Math.max(1, Math.min(4, Number.isFinite(n) ? Math.round(n) : 1));
+  }
+
+  upsertTaskRow(noteId, fields, existingId = null, taskType = 'transcribe') {
+    const ts = require('./time-utils').nowISO();
+    if (existingId) {
+      const cols = [];
+      const params = [];
+      for (const [k, v] of Object.entries(fields)) { cols.push(`${k} = ?`); params.push(v); }
+      cols.push('updated_at = ?'); params.push(ts);
+      this.db.run(`UPDATE note_tasks SET ${cols.join(', ')} WHERE id = ?`, [...params, existingId]);
+      return existingId;
+    }
+    const id = 'nt_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    const all = { id, video_note_id: noteId, task_type: taskType, status: 'queued', progress: 0, speed_text: '', processed_sec: 0, checkpoint_json: '[]', retry_count: 0, error: '', started_at: ts, finished_at: null, created_at: ts, updated_at: ts, ...fields };
+    const keys = Object.keys(all);
+    this.db.run(`INSERT INTO note_tasks (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`, keys.map((k) => all[k]));
+    return id;
+  }
+
+  getTaskHistory(noteId) {
+    try {
+      return this.db.all('SELECT * FROM note_tasks WHERE video_note_id = ? ORDER BY created_at DESC LIMIT 20', [noteId]);
+    } catch (_) { return []; }
+  }
+
+  enqueueTranscription(noteId, opts = {}) {
     const note = vn.getVideoNote(this.db, noteId);
     if (!note) throw new Error('视频笔记不存在');
     if (!note.video_path || !fs.existsSync(note.video_path)) {
-      throw new Error('找不到原始视频文件（可能已被移动或删除）：\n' + (note.video_path || '空路径'));
+      throw new Error('找不到本地视频文件（可能尚未下载完成、已被移动或删除）：\n' + (note.video_path || '空路径'));
     }
 
-    if (this.current && this.current.noteId === noteId) return { queued: false, running: true };
+    if (this.activeTasks.has(noteId)) return { queued: false, running: true };
     if (this.queue.includes(noteId)) return { queued: true, position: this.queue.indexOf(noteId) + 1 };
 
+    // 智能断点判断：暂停状态且有已识别片段默认从断点继续；forceFresh 则从头重转
+    const wantResume = opts.resume !== undefined
+      ? !!opts.resume
+      : (note.status === 'paused' && Array.isArray(note.segments) && note.segments.length > 0);
+    const forceFresh = !!opts.forceFresh;
+    const willResume = wantResume && !forceFresh && note.segments.length > 0;
+
+    const prevMaxEnd = willResume ? note.segments.reduce((m, s) => Math.max(m, Number(s.end) || 0), 0) : 0;
+    const resumeSec = willResume ? Math.max(note.start_offset || 0, Number(note.resume_from_sec || prevMaxEnd) || 0) : (note.start_offset || 0);
+
+    const taskRowId = this.upsertTaskRow(noteId, { task_type: 'transcribe', status: 'queued', progress: 0, processed_sec: resumeSec, error: '' }, null, 'transcribe');
+
     this.queue.push(noteId);
+    this.queueOpts.set(noteId, { resume: willResume, resumeSec, forceFresh: forceFresh || !willResume, taskRowId, retryCount: Number(opts.retryCount || 0) });
     vn.updateVideoNote(this.db, noteId, {
       status: 'queued',
-      progress: 0,
+      progress: willResume ? (note.duration_seconds ? Math.min(0.99, resumeSec / note.duration_seconds) : 0) : 0,
       error: '',
-      stage_text: this.current ? `排队等待中（第 ${this.queue.length} 位）…` : '准备开始转写…',
+      stage_text: willResume ? `已排队：将从断点 ${vn.fmtTimestamp(resumeSec)} 继续转写（前 ${note.segments.length} 段已保留）…` : (this.queue.length > 1 ? `排队等待中（第 ${this.queue.length} 位）…` : '准备开始转写…'),
     });
     this.emitNotesChanged('enqueue');
     this.pumpQueue();
-    return { queued: true };
+    return { queued: true, resume: willResume, resumeSec };
+  }
+
+  pauseTask(noteId) {
+    const qIdx = this.queue.indexOf(noteId);
+    if (qIdx >= 0) {
+      this.queue.splice(qIdx, 1);
+      const qOpt = this.queueOpts.get(noteId);
+      this.queueOpts.delete(noteId);
+      vn.updateVideoNote(this.db, noteId, { status: 'paused', stage_text: '已暂停排队（点「继续转写」可恢复）' });
+      if (qOpt && qOpt.taskRowId) this.upsertTaskRow(noteId, { status: 'paused' }, qOpt.taskRowId);
+      this.emitNotesChanged('paused');
+      return { paused: true };
+    }
+    const task = this.activeTasks.get(noteId);
+    if (task) {
+      task.paused = true;
+      try { if (task.child) task.child.kill(); } catch (_) {}
+      vn.updateProgressFast(this.db, noteId, { stage_text: '正在保存断点并暂停转写…' });
+      this.emitProgress(noteId);
+      return { paused: true, killing: true };
+    }
+    return { paused: false };
+  }
+
+  resumeTask(noteId) {
+    const note = vn.getVideoNote(this.db, noteId);
+    if (!note) throw new Error('笔记不存在');
+    if (note.video_path && fs.existsSync(note.video_path)) {
+      return this.enqueueTranscription(noteId, { resume: true });
+    }
+    throw new Error('本地文件不存在，无法继续转写');
+  }
+
+  retryTask(noteId, fromFresh = false) {
+    const history = this.getTaskHistory(noteId).filter((t) => t.task_type === 'transcribe');
+    const prevRetry = history.length ? Number(history[0].retry_count || 0) : 0;
+    const note = vn.getVideoNote(this.db, noteId);
+    const useResume = !fromFresh && note && note.segments && note.segments.length > 0;
+    return this.enqueueTranscription(noteId, { resume: useResume, forceFresh: fromFresh || !useResume, retryCount: prevRetry + 1 });
   }
 
   cancelTask(noteId) {
     const qIdx = this.queue.indexOf(noteId);
     if (qIdx >= 0) {
       this.queue.splice(qIdx, 1);
+      const qOpt = this.queueOpts.get(noteId);
+      this.queueOpts.delete(noteId);
       vn.updateVideoNote(this.db, noteId, { status: 'cancelled', stage_text: '已取消排队' });
+      if (qOpt && qOpt.taskRowId) this.upsertTaskRow(noteId, { status: 'cancelled' }, qOpt.taskRowId);
       this.emitNotesChanged('cancel-queue');
       return { cancelled: true };
     }
-    if (this.current && this.current.noteId === noteId) {
-      this.current.cancelled = true;
-      try { if (this.current.child) this.current.child.kill(); } catch (_) {}
+    const task = this.activeTasks.get(noteId);
+    if (task) {
+      task.cancelled = true;
+      try { if (task.child) task.child.kill(); } catch (_) {}
       return { cancelled: true };
     }
     return { cancelled: false };
   }
 
-  /** 串行泵：一次只运行一个转写任务 */
   pumpQueue() {
-    if (this.current) return;
-    while (this.queue.length > 0) {
+    const maxC = this.getConcurrency();
+    while (this.activeTasks.size < maxC && this.queue.length > 0) {
       const nextId = this.queue.shift();
       const note = vn.getVideoNote(this.db, nextId);
-      if (!note) continue;
+      if (!note) { this.queueOpts.delete(nextId); continue; }
       // 更新剩余排队位置
       this.queue.forEach((qid, idx) => {
         vn.updateProgressFast(this.db, qid, { stage_text: `排队等待中（第 ${idx + 1} 位）…` });
       });
-      this.current = { noteId: nextId, child: null, cancelled: false, segments: Array.isArray(note.segments) ? [...note.segments] : [] };
-      this.runTranscriptionTask(this.current, note).catch((err) => {
+      const qOpt = this.queueOpts.get(nextId) || { resume: false, resumeSec: note.start_offset || 0, forceFresh: true, taskRowId: null, retryCount: 0 };
+      this.queueOpts.delete(nextId);
+      const task = {
+        noteId: nextId,
+        taskRowId: qOpt.taskRowId || this.upsertTaskRow(nextId, { task_type: 'transcribe', status: 'queued' }, null, 'transcribe'),
+        child: null,
+        cancelled: false,
+        paused: false,
+        opts: qOpt,
+        segments: Array.isArray(note.segments) ? [...note.segments] : [],
+        lastProcessedAbsSec: qOpt.resumeSec || note.start_offset || 0,
+      };
+      this.activeTasks.set(nextId, task);
+      this.current = this.activeTasks.values().next().value || null; // 兼容旧引用
+      this.upsertTaskRow(nextId, { status: 'transcribing', retry_count: task.opts.retryCount || 0, started_at: require('./time-utils').nowISO() }, task.taskRowId);
+      this.runTranscriptionTask(task, note).catch((err) => {
         console.error('[asr] task error:', err);
       });
-      return;
     }
+    this.current = this.activeTasks.values().next().value || null;
   }
 
-  spawnAsrRunner(pyExe, args, onJson, onStderrLine) {
+  spawnAsrRunner(pyExe, args, taskOrOnJson, onJsonMaybe, onStderrLineMaybe) {
+    // 兼容两种签名：spawnAsrRunner(py, args, task, onJson, onErr) 与旧式 spawnAsrRunner(py, args, onJson)
+    let task = null;
+    let onJson = null;
+    let onStderrLine = null;
+    if (typeof taskOrOnJson === 'function') {
+      onJson = taskOrOnJson;
+      onStderrLine = onJsonMaybe;
+    } else {
+      task = taskOrOnJson;
+      onJson = onJsonMaybe;
+      onStderrLine = onStderrLineMaybe;
+    }
     return new Promise((resolve) => {
       const child = spawn(pyExe, args, {
         cwd: this.userDataDir,
         env: this.childEnv(),
         windowsHide: true,
       });
-      if (this.current) this.current.child = child;
+      if (task) task.child = child;
       let buf = '';
       let errBuf = '';
 
@@ -442,9 +560,7 @@ class AsrManager {
           try {
             const obj = JSON.parse(line);
             onJson(obj);
-          } catch (_) {
-            // 非 JSON 行忽略（例如三方库杂项输出）
-          }
+          } catch (_) {}
         }
       });
       child.stderr.on('data', (chunk) => {
@@ -456,6 +572,7 @@ class AsrManager {
         resolve({ code: -1, errorText: '启动 Python 进程失败：' + err.message });
       });
       child.on('close', (code) => {
+        if (task && task.child === child) task.child = null;
         resolve({ code: code === null ? -1 : code, errorText: errBuf.trim().slice(-1200) });
       });
     });
@@ -465,26 +582,26 @@ class AsrManager {
     const db = this.db;
     const id = note.id;
     const finishUp = () => {
-      if (this.current === task) {
-        this.current = null;
-        this.pumpQueue();
-      }
+      this.activeTasks.delete(id);
+      this.current = this.activeTasks.values().next().value || null;
+      this.pumpQueue();
     };
 
     try {
       const py = await this.resolveAsrPython();
-      if (task.cancelled) return finishUp();
+      if (task.cancelled || task.paused) return this.finishStoppedTask(task, note, py.pythonExe && !py.ok);
       if (!py.ok) {
         vn.updateVideoNote(db, id, {
           status: 'error',
           stage_text: '缺少转写组件',
-          error: '未检测到可用的本地语音识别环境（faster-whisper）。请点击本页右上角「转写组件 / 安装」一键安装（约 150MB，仅安装一次），或在 AI/组件设置中指定已装 faster-whisper 的 Python 路径。',
+          error: '未检测到可用的本地语音识别环境（faster-whisper）。请点击「转写组件 / 安装」一键安装（仅一次），或在设置中指定 Python 路径。',
         });
+        this.upsertTaskRow(id, { status: 'error', error: '缺少 faster-whisper 环境', finished_at: require('./time-utils').nowISO() }, task.taskRowId);
         this.emitNotesChanged('error');
         return finishUp();
       }
 
-      // 若本地模型目录还没下载好，自动下载所选模型
+      // 本地模型目录未就绪则自动下载
       const modelDir = path.join(this.modelsDir, note.model_size);
       if (!fs.existsSync(path.join(modelDir, 'model.bin'))) {
         vn.updateVideoNote(db, id, {
@@ -493,31 +610,54 @@ class AsrManager {
           progress: 0,
         });
         this.emitNotesChanged('download-model');
-        const dl = await this.downloadModelForTask(note.model_size, modelDir, task);
+        const dl = await this.downloadModelForTask(note.modelSize || note.model_size, modelDir, task);
         if (!dl.ok) {
-          if (task.cancelled) vn.updateVideoNote(db, id, { status: 'cancelled', stage_text: '已取消模型下载' });
-          else vn.updateVideoNote(db, id, { status: 'error', stage_text: '模型下载失败', error: dl.error || '模型下载失败，请检查网络后重试' });
+          if (task.paused) return this.finishStoppedTask(task, vn.getVideoNote(db, id));
+          vn.updateVideoNote(db, id, { status: task.cancelled ? 'cancelled' : 'error', stage_text: task.cancelled ? '已取消模型下载' : '模型下载失败', error: dl.error || '模型下载失败，请检查网络后重试' });
+          this.upsertTaskRow(id, { status: task.cancelled ? 'cancelled' : 'error', error: dl.error || '模型下载失败', finished_at: require('./time-utils').nowISO() }, task.taskRowId);
           this.emitNotesChanged('error');
           db.saveNow();
           return finishUp();
         }
       }
 
-      // 如果当前笔记已有部分逐字稿（如上次中断保留的）且是重新转写，清空重新识别；若是 queued 但 segments 非空且标记重新转写，默认重新转写干净版本
-      if (task.isFresh !== false) task.segments = [];
-      db.run("UPDATE video_notes SET segments = '[]', progress = 0 WHERE id = ?", [id]);
+      const baseOffset = Number(note.start_offset || 0);
+      const resumeMode = !!task.opts.resume && !task.opts.forceFresh;
+      const resumeSec = resumeMode
+        ? Math.max(baseOffset, Number(task.opts.resumeSec || note.resume_from_sec) || task.segments.reduce((m, s) => Math.max(m, Number(s.end) || 0), 0))
+        : baseOffset;
+
+      if (resumeMode) {
+        task.segments = task.segments.filter((s) => Number(s.end) <= resumeSec + 0.3).map((s, i) => ({ index: i + 1, start: Number(s.start), end: Number(s.end), text: s.text }));
+      } else {
+        task.segments = [];
+      }
+      db.run('UPDATE video_notes SET segments = ?, progress = ?, resume_from_sec = ? WHERE id = ?', [JSON.stringify(task.segments), resumeMode && note.duration_seconds ? resumeSec / note.duration_seconds : 0, resumeSec, id]);
+
       vn.updateVideoNote(db, id, {
         status: 'transcribing',
-        progress: 0.01,
+        progress: resumeMode ? 0.05 : 0.01,
         error: '',
-        stage_text: '启动本地识别引擎…',
+        stage_text: resumeMode ? `正在从断点 ${vn.fmtTimestamp(resumeSec)} 继续识别语音…` : '启动本地识别引擎…',
       });
       this.emitNotesChanged('transcribe-start');
+      this.emitProgress(id);
 
-      let lastDbProgressWrite = 0;
-      let lastErrorMsg = '';
-      let mediaDuration = null;
+      // 计算本次要识别的绝对时间范围（用于全局百分比显示）
+      let sliceStartAbs = resumeSec;
+      let sliceLenSec = 0;
+      let totalMediaDur = Number(note.duration_seconds || 0) || null;
+      const baseLimit = note.duration_limit ? Number(note.duration_limit) : null;
+      const durArg = baseLimit !== null ? Math.max(0, baseLimit - (sliceStartAbs - baseOffset)) : 0;
 
+      // 若指定截取窗口已全部转完则直接跳到笔记生成
+      if (baseLimit !== null && (sliceStartAbs - baseOffset) >= baseLimit - 0.5 && task.segments.length > 0) {
+        this.upsertTaskRow(id, { status: 'done', progress: 1, finished_at: require('./time-utils').nowISO() }, task.taskRowId);
+        await this.runPostTranscribeSummary(vn.getVideoNote(db, id));
+        return finishUp();
+      }
+
+      const lang = this.db.getAllSettings().transcribe_language || note.language || 'zh';
       const args = [
         this.runnerPath,
         '--mode', 'transcribe',
@@ -525,44 +665,65 @@ class AsrManager {
         '--model', note.model_size,
         '--model-dir', modelDir,
         '--cache-dir', path.join(this.modelsDir, '_hf_cache'),
-        '--language', 'zh',
-        '--start', String(note.start_offset || 0),
-        '--duration', String(note.duration_limit || 0),
+        '--language', lang || 'zh',
+        '--device', 'auto',
+        '--start', String(sliceStartAbs),
+        '--duration', String(durArg || 0),
         '--subject', note.subject || '',
       ];
 
-      const res = await this.spawnAsrRunner(py.pythonExe, args, (obj) => {
+      let lastDbProgressWrite = 0;
+      let lastErrorMsg = '';
+      const filterThreshold = resumeMode ? resumeSec + 0.3 : -1;
+
+      const res = await this.spawnAsrRunner(py.pythonExe, args, task, (obj) => {
+        if (task.cancelled || task.paused) return;
         if (obj.type === 'status') {
           const st = obj.stage === 'extracting' ? 'extracting' : 'transcribing';
           vn.updateProgressFast(db, id, { status: st, stage_text: obj.text || '' });
           this.emitProgress(id);
+        } else if (obj.type === 'extract_progress') {
+          vn.updateProgressFast(db, id, { stage_text: `正在解码音轨片段… ${Math.round((obj.percent || 0) * 100)}%` });
+          this.emitProgress(id);
         } else if (obj.type === 'info') {
-          mediaDuration = obj.totalDuration || mediaDuration;
-          vn.updateProgressFast(db, id, { duration_seconds: obj.totalDuration || null });
+          totalMediaDur = obj.totalDuration || totalMediaDur;
+          sliceLenSec = obj.sliceDuration || 0;
+          db.run('UPDATE video_notes SET duration_seconds = ?, device_used = ? WHERE id = ?', [totalMediaDur, obj.device || 'cpu', id]);
         } else if (obj.type === 'segment') {
+          // 断点续传时跳过与已保留片段重叠的部分（全新转写时 filterThreshold=-1 不过滤任何片段）
+          if (Number(obj.end) <= filterThreshold) return;
           const seg = { index: task.segments.length + 1, start: obj.start, end: obj.end, text: obj.text };
           task.segments.push(seg);
-          vn.appendSegmentFast(db, id, task.segments, seg);
+          task.lastProcessedAbsSec = Math.max(task.lastProcessedAbsSec || 0, Number(obj.end) || 0);
+          vn.appendSegmentFast(db, id, task.segments);
           this.emitSegment(id, seg);
         } else if (obj.type === 'progress') {
           const now = Date.now();
-          if (now - lastDbProgressWrite > 900) {
+          if (now - lastDbProgressWrite > 800) {
             lastDbProgressWrite = now;
-            vn.updateProgressFast(db, id, { progress: obj.percent });
+            let globalPct = obj.percent;
+            if (totalMediaDur && totalMediaDur > 0 && sliceLenSec) {
+              globalPct = Math.min(0.99, Math.max(0, (sliceStartAbs + (obj.percent || 0) * sliceLenSec) / totalMediaDur));
+            } else {
+              globalPct = Math.min(0.99, Math.max(0.01, obj.percent || 0));
+            }
+            vn.updateProgressFast(db, id, { progress: globalPct });
+            this.upsertTaskRow(id, { status: 'transcribing', progress: globalPct, processed_sec: task.lastProcessedAbsSec || sliceStartAbs }, task.taskRowId);
             this.emitProgress(id);
+            db.saveNow();
           }
         } else if (obj.type === 'error') {
           lastErrorMsg = obj.message || '';
+        } else if (obj.type === 'done') {
+          if (obj.language) db.run('UPDATE video_notes SET language = ? WHERE id = ?', [obj.language, id]);
         }
       });
 
+      if (task.paused) return this.finishStoppedTask(task, vn.getVideoNote(db, id), false, true);
+
       if (task.cancelled) {
-        const cnt = task.segments.length;
-        vn.updateVideoNote(db, id, {
-          status: cnt > 0 ? 'transcribed' : 'cancelled',
-          progress: cnt > 0 ? 1 : 0,
-          stage_text: cnt > 0 ? `已取消转写（保留了已识别的 ${cnt} 段逐字稿，可继续总结）` : '已取消转写',
-        });
+        vn.updateVideoNote(db, id, { status: 'cancelled', stage_text: `已取消转写（已识别的 ${task.segments.length} 段逐字稿已保留，可继续转写或总结）`, resumeFromSec: task.lastProcessedAbsSec || resumeSec });
+        this.upsertTaskRow(id, { status: 'cancelled', processed_sec: task.lastProcessedAbsSec || resumeSec, finished_at: require('./time-utils').nowISO() }, task.taskRowId);
         this.emitNotesChanged('cancelled');
         db.saveNow();
         return finishUp();
@@ -570,64 +731,35 @@ class AsrManager {
 
       if (res.code !== 0) {
         const errText = (lastErrorMsg || res.errorText || '语音识别进程异常退出').slice(0, 600);
+        const hasPart = task.segments.length > 0;
         vn.updateVideoNote(db, id, {
-          status: task.segments.length > 0 ? 'transcribed' : 'error',
-          stage_text: task.segments.length > 0 ? '转写中途出错，已保留部分逐字稿' : '转写失败',
+          status: hasPart ? 'paused' : 'error',
+          stage_text: hasPart ? `转写中断，已保留前 ${vn.fmtTimestamp(task.lastProcessedAbsSec)} 的 ${task.segments.length} 段文稿，可点「继续转写」接着识别` : '转写失败（可点「重试」）',
           error: errText,
+          resumeFromSec: task.lastProcessedAbsSec || resumeSec,
         });
+        this.upsertTaskRow(id, { status: hasPart ? 'paused' : 'error', error: errText, processed_sec: task.lastProcessedAbsSec || resumeSec, finished_at: require('./time-utils').nowISO() }, task.taskRowId);
         this.emitNotesChanged('error');
+        this.onNotify({ title: '⚠️ 视频转写中断', body: hasPart ? `已保留部分逐字稿（${task.segments.length} 段），可在视频笔记中从断点继续。原因：${errText.slice(0, 80)}` : `《${note.title}》转写失败：${errText.slice(0, 80)}` });
         db.saveNow();
         return finishUp();
       }
 
-      // 转写成功 -> 自动总结处理
       vn.updateVideoNote(db, id, {
         progress: 1,
+        resumeFromSec: 0,
         stage_text: `语音转写完成（共 ${task.segments.length} 段）`,
-        duration_seconds: mediaDuration,
+        duration_seconds: totalMediaDur || note.duration_seconds,
       });
+      this.upsertTaskRow(id, { status: 'done', progress: 1, processed_sec: totalMediaDur || 0, finished_at: require('./time-utils').nowISO() }, task.taskRowId);
+      db.saveNow();
       this.emitNotesChanged('transcribed');
 
-      const freshNote = vn.getVideoNote(db, id);
-      if (freshNote.auto_summary === 'local') {
-        const summary = vn.buildLocalSummary({
-          title: freshNote.title,
-          subject: freshNote.subject,
-          chapter: freshNote.chapter,
-          segments: freshNote.segments,
-        });
-        vn.updateVideoNote(db, id, {
-          note_markdown: summary.markdown,
-          summary_mode: 'local',
-          status: 'done',
-          stage_text: '转写完成，已本地离线整理笔记',
-        });
-        this.emitNotesChanged('done');
-        this.onNotify({
-          title: '✅ 视频笔记已生成（本地离线整理）',
-          body: `《${freshNote.title}》已完成语音转写与笔记整理，共 ${freshNote.segments.length} 段。`,
-        });
-      } else if (freshNote.auto_summary === 'ai') {
-        const settings = db.getAllSettings();
-        if (!settings.ai_api_key) {
-          vn.updateVideoNote(db, id, {
-            status: 'transcribed',
-            stage_text: '转写完成（未配置 API Key，已保留逐字稿，可点「本地整理」或配置 Key 后点「AI 总结」）',
-          });
-          this.emitNotesChanged('transcribed');
-          this.onNotify({ title: '✅ 视频语音转写完成', body: `《${freshNote.title}》逐字稿已生成，可在软件内继续总结成笔记。` });
-        } else {
-          try {
-            await this.performAiSummary(freshNote.id);
-            this.onNotify({ title: '✅ AI 视频笔记已生成', body: `《${freshNote.title}》已完成 AI 结构化笔记整理。` });
-          } catch (e) {
-            vn.updateVideoNote(db, id, { status: 'transcribed', stage_text: 'AI 自动总结失败，逐字稿已保留，可手动重试', error: e.message });
-          }
-        }
-      } else {
-        vn.updateVideoNote(db, id, { status: 'transcribed', stage_text: '转写完成（未自动总结），请选择「本地整理」或「AI 总结」' });
-        this.emitNotesChanged('transcribed');
-        this.onNotify({ title: '✅ 视频语音转写完成', body: `《${freshNote.title}》逐字稿已生成，可打开查看。` });
+      await this.runPostTranscribeSummary(vn.getVideoNote(db, id));
+
+      // 转写与总结结束后，若是「在线下载的临时文件」且开启了自动清理，安全删除临时视频
+      if (this.downloadManager) {
+        try { this.downloadManager.cleanTempFileIfNeeded(id); } catch (_) {}
       }
 
       db.saveNow();
@@ -636,9 +768,69 @@ class AsrManager {
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
       vn.updateVideoNote(db, id, { status: 'error', stage_text: '任务出错', error: msg });
+      this.upsertTaskRow(id, { status: 'error', error: msg, finished_at: require('./time-utils').nowISO() }, task.taskRowId);
       this.emitNotesChanged('error');
       db.saveNow();
       finishUp();
+    }
+  }
+
+  finishStoppedTask(task, note, missingPy = false, isPaused = true) {
+    const db = this.db;
+    const id = note.id;
+    const lastSec = task.segments.length ? task.segments.reduce((m, s) => Math.max(m, Number(s.end) || 0), 0) : (note.resume_from_sec || 0);
+    if (!isPaused) {
+      vn.updateVideoNote(db, id, { status: 'cancelled', stage_text: '已取消任务', resumeFromSec: lastSec });
+      this.upsertTaskRow(id, { status: 'cancelled', processed_sec: lastSec, finished_at: require('./time-utils').nowISO() }, task.taskRowId);
+    } else {
+      vn.updateVideoNote(db, id, {
+        status: 'paused',
+        resumeFromSec: lastSec,
+        stage_text: `已暂停（已保留 ${task.segments.length} 段文稿，识别至 ${vn.fmtTimestamp(lastSec)}，点「继续转写」接着识别）`,
+        progress: note.duration_seconds ? Math.min(0.99, lastSec / note.duration_seconds) : note.progress,
+      });
+      this.upsertTaskRow(id, { status: 'paused', processed_sec: lastSec }, task.taskRowId);
+    }
+    db.saveNow();
+    this.emitNotesChanged(isPaused ? 'paused' : 'cancelled');
+    this.emitProgress(id);
+    this.activeTasks.delete(id);
+    this.current = this.activeTasks.values().next().value || null;
+    this.pumpQueue();
+  }
+
+  async runPostTranscribeSummary(freshNote) {
+    const id = freshNote.id;
+    if (freshNote.auto_summary === 'local') {
+      this.performLocalSummary(id);
+      this.onNotify({ title: '✅ 视频笔记已生成（本地离线整理）', body: `《${freshNote.title}》已完成转写与 7 节模板笔记整理，共 ${freshNote.segments.length} 段。` });
+    } else if (freshNote.auto_summary === 'ai') {
+      const settings = this.db.getAllSettings();
+      const mode = settings.note_engine_mode === 'local_llm' ? 'local_llm' : 'cloud_ai';
+      if (mode === 'local_llm') {
+        try {
+          await this.performStreamingSummary(id, { mode: 'local_llm' });
+          this.onNotify({ title: '✅ 本地大模型笔记已生成', body: `《${freshNote.title}》已通过本地模型接口完成笔记整理（数据未外发）。` });
+        } catch (e) {
+          vn.updateVideoNote(this.db, id, { status: 'transcribed', stage_text: '本地模型接口总结失败，逐字稿已完整保留，可重试或改用本地离线整理', error: e.message });
+          this.emitNotesChanged('ai-error');
+        }
+      } else {
+        // 合规红线：自动后台任务绝不未经二次确认把文字稿发往云端！
+        if (freshNote.segments && freshNote.segments.length) {
+          try { this.performLocalSummary(id); } catch (_) {}
+        }
+        vn.updateVideoNote(this.db, id, {
+          status: 'transcribed',
+          stage_text: '转写完成（按隐私规则未自动上传云端；已生成离线整理稿，可手动点击「AI 精讲」并确认后上传云端精修）',
+        });
+        this.emitNotesChanged('transcribed');
+        this.onNotify({ title: '✅ 视频语音转写完成', body: `《${freshNote.title}》逐字稿已生成，已提供离线整理稿；需要云端精修请手动确认上传。` });
+      }
+    } else {
+      vn.updateVideoNote(this.db, id, { status: 'transcribed', stage_text: '转写完成（未自动总结），请选择「本地整理」或「AI 总结」' });
+      this.emitNotesChanged('transcribed');
+      this.onNotify({ title: '✅ 视频语音转写完成', body: `《${freshNote.title}》逐字稿已生成，可打开查看。` });
     }
   }
 
@@ -646,94 +838,277 @@ class AsrManager {
     const pyExe = this.venvPythonPath();
     for (const endpoint of HF_ENDPOINTS) {
       let lastErr = '';
-      const res = await new Promise((resolve) => {
-        const args = [
-          this.runnerPath, '--mode', 'download', '--model', modelSize,
-          '--model-dir', modelDir, '--hf-endpoint', endpoint,
-        ];
-        // 复用 venvPython 若存在，否则用当前解析到的 python
-        const exe = fs.existsSync(pyExe) ? pyExe : (this.pyCheckCache && this.pyCheckCache.pythonExe) || 'python';
-        const child = spawn(exe, args, { cwd: this.userDataDir, env: this.childEnv(), windowsHide: true });
-        task.child = child;
-        let errText = '';
-        child.stdout.on('data', () => {}); // 排空管道防阻塞
-        child.stderr.on('data', (c) => {
-          const s = c.toString('utf8');
-          errText = (errText + s).slice(-3000);
-          // 解析 HF 进度百分比用于阶段提示
-          const m = s.match(/model\.bin[^\n]*?(\d{1,3})%/);
-          if (m) {
-            vn.updateProgressFast(this.db, task.noteId, { stage_text: `正在下载 ${modelSize} 模型权重（${m[1]}%）…` });
-            this.emitProgress(task.noteId);
-          }
-        });
-        child.on('close', (code) => resolve({ code, errText }));
-        child.on('error', (e) => resolve({ code: -1, errText: e.message }));
+      const args = [
+        this.runnerPath, '--mode', 'download', '--model', modelSize,
+        '--model-dir', modelDir, '--hf-endpoint', endpoint,
+      ];
+      const exe = fs.existsSync(pyExe) ? pyExe : (this.pyCheckCache && this.pyCheckCache.pythonExe) || 'python';
+      const res = await this.spawnAsrRunner(exe, args, task, (obj) => {
+        if (obj.type === 'download_progress' && task.noteId && task.noteId !== 'model-download') {
+          const pctTxt = obj.percent ? `（已下载 ${obj.downloadedMB || 0}MB / 约 ${obj.approxMB || ''}MB，${Math.round(obj.percent * 100)}%）` : '';
+          vn.updateProgressFast(this.db, task.noteId, { stage_text: `正在下载 ${modelSize} 模型权重${pctTxt}…` });
+          this.emitProgress(task.noteId);
+        }
       });
+      lastErr = res.errorText || '';
       if (res.code === 0 && fs.existsSync(path.join(modelDir, 'model.bin'))) return { ok: true };
-      lastErr = res.errText;
-      if (task.cancelled) break;
+      if (task.cancelled || task.paused) return { ok: false, cancelled: true, error: '下载已中断' };
       console.warn('[asr] model download failed from', endpoint, lastErr.slice(-200));
     }
-    return { ok: false, error: '模型下载失败：' + endpoint + ' 无法访问。请检查网络，或手动下载 Systran/faster-whisper-' + modelSize + ' 模型文件放入：' + modelDir };
+    return { ok: false, error: `模型下载失败：镜像站不可达。请检查网络后重试，或手动下载 Systran/faster-whisper-${modelSize} 模型文件放入：${modelDir}` };
   }
 
-  /** AI 总结（仅基于文字稿；失败时不覆盖原有笔记） */
-  async performAiSummary(noteId) {
+  /** 在组件设置面板手动下载某个模型规格（带进度事件） */
+  downloadModelStandalone(modelSize) {
+    if (!MODEL_SPECS[modelSize]) throw new Error('未知的模型规格');
+    const cur = this.modelDownloads.get(modelSize);
+    if (cur && cur.running) return { started: false, alreadyRunning: true };
+
+    const state = { running: true, percent: 0, downloadedMB: 0, approxMB: MODEL_SPECS[modelSize].approxMB, error: '', cancelled: false };
+    this.modelDownloads.set(modelSize, state);
+    const modelDir = path.join(this.modelsDir, modelSize);
+
+    (async () => {
+      const py = await this.resolveAsrPython();
+      const exe = fs.existsSync(this.venvPythonPath()) ? this.venvPythonPath() : (py.ok ? py.pythonExe : this.venvPythonPath());
+      let lastErr = '';
+      for (const endpoint of HF_ENDPOINTS) {
+        if (state.cancelled) break;
+        await new Promise((resolve) => {
+          const args = [this.runnerPath, '--mode', 'download', '--model', modelSize, '--model-dir', modelDir, '--hf-endpoint', endpoint];
+          const child = spawn(exe, args, { cwd: this.userDataDir, env: this.childEnv(), windowsHide: true });
+          state.child = child;
+          let buf = '';
+          child.stdout.on('data', (c) => {
+            buf += c.toString('utf8');
+            let nl;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (!line) continue;
+              try {
+                const obj = JSON.parse(line);
+                if (obj.type === 'download_progress') {
+                  state.percent = obj.percent || 0;
+                  state.downloadedMB = obj.downloadedMB || 0;
+                  this.onEvent('model-download-progress', { size: modelSize, ...state, status: 'running' });
+                } else if (obj.type === 'model_ready') {
+                  state.percent = 1;
+                }
+              } catch (_) {}
+            }
+          });
+          child.stderr.on('data', (c) => { lastErr = (lastErr + c.toString('utf8')).slice(-2000); });
+          child.on('close', (code) => resolve({ code, errText: lastErr }));
+        });
+        if (fs.existsSync(path.join(modelDir, 'model.bin'))) {
+          state.running = false;
+          state.percent = 1;
+          this.onEvent('model-download-progress', { size: modelSize, ...state, status: 'done' });
+          this.emitNotesChanged('model-downloaded');
+          return;
+        }
+      }
+      state.running = false;
+      state.error = state.cancelled ? '已取消下载' : ('模型下载失败：' + (lastErr.split('\n').pop() || '请检查网络连接'));
+      this.onEvent('model-download-progress', { size: modelSize, ...state, status: state.cancelled ? 'cancelled' : 'error' });
+    })();
+
+    return { started: true };
+  }
+
+  cancelModelDownload(modelSize) {
+    const state = this.modelDownloads.get(modelSize);
+    if (state && state.running) {
+      state.cancelled = true;
+      try { if (state.child) state.child.kill(); } catch (_) {}
+      state.running = false;
+      this.onEvent('model-download-progress', { size: modelSize, ...state, status: 'cancelled' });
+      return { cancelled: true };
+    }
+    return { cancelled: false };
+  }
+
+  deleteModel(modelSize) {
+    if (!MODEL_SPECS[modelSize]) throw new Error('未知模型规格');
+    for (const t of this.activeTasks.values()) {
+      const n = vn.getVideoNote(this.db, t.noteId);
+      if (n && n.model_size === modelSize) throw new Error(`模型 ${modelSize} 正在被转写任务使用，请先暂停或取消该任务后再删除。`);
+    }
+    const dir = path.join(this.modelsDir, modelSize);
+    if (!fs.existsSync(dir)) return { deleted: false, reason: '本地尚未下载该模型' };
+    fs.rmSync(dir, { recursive: true, force: true });
+    this.emitNotesChanged('model-deleted');
+    return { deleted: true, modelSize };
+  }
+
+  /** AI 总结（兼容旧入口：走流式引擎非云端确认场景仅限内部；外部 UI 请用 performStreamingSummary） */
+  async performAiSummary(noteId, opts = {}) {
+    // 旧的直接云端非流式调用保留给无 opts 的内部兼容；为遵循合规，默认若走云端且 opts.confirmed !== true 则明确拦截
+    return this.performStreamingSummary(noteId, { mode: opts.mode || 'cloud_ai', confirmed: opts.confirmed, templateId: opts.templateId, compressedOnly: opts.compressedOnly, sectionMarkdown: opts.sectionMarkdown });
+  }
+
+  /** 流式笔记生成（本地兼容接口 local_llm 或云端 cloud_ai；云端必须 confirmed=true 二次确认） */
+  async performStreamingSummary(noteId, { mode = 'cloud_ai', confirmed = false, templateId = '', templatePrompt = '', compressedOnly = false, sectionMarkdown = null, resumeCheckpoints = null } = {}) {
     const db = this.db;
     const note = vn.getVideoNote(db, noteId);
     if (!note) throw new Error('笔记不存在');
-    const settings = db.getAllSettings();
+    if (this.streamJobs.has(noteId)) throw new Error('该笔记正在生成中，请先等待完成或点击「停止生成」');
 
-    const prevStatus = note.status;
+    const settings = db.getAllSettings();
+    // 强制后端兜底：调用云端接口前必须经过用户确认（防止绕过 UI）
+    if (mode === 'cloud_ai' && confirmed !== true) {
+      throw new Error('调用云端大模型 API 前需要您确认文字稿上传（隐私保护：发送前必须二次确认）。');
+    }
+    // 同时检查：若 local_llm 接口被用户填成了非本地公网地址，同样要求确认上传
+    if (mode === 'local_llm' && confirmed !== true) {
+      const lb = settings.local_llm_base_url || '';
+      const isLocal = /^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\]|192\.168\.|10\.)/i.test(lb);
+      if (!isLocal) throw new Error('当前配置的模型接口地址不是本机/局域网地址，发送至该地址前需要您确认数据外发（confirmed=true）。');
+    }
+
+    const tplSvc = require('./services/note-template-service');
+    const tpl = templatePrompt
+      ? { prompt: templatePrompt }
+      : tplSvc.resolveTemplate(db, { templateId: templateId || note.template_id || settings.note_template_id, subject: note.subject });
+
+    const prevNote = vn.getVideoNote(db, noteId);
+    const prevStatus = prevNote.status === 'summarizing' ? 'transcribed' : prevNote.status;
+    const abortController = new AbortController();
+    const taskRowId = this.upsertTaskRow(noteId, {
+      task_type: 'summary', status: 'summarizing', progress: 0.05,
+      checkpoint_json: JSON.stringify(resumeCheckpoints || []),
+    }, null, 'summary');
+
+    this.streamJobs.set(noteId, { abortController, taskRowId });
     vn.updateVideoNote(db, noteId, {
-      status: 'summarizing',
-      stage_text: '正在请求 AI 大模型总结文字稿…',
-      progress: 0.2,
-      error: '',
+      status: 'summarizing', stage_text: mode === 'local_llm' ? `本地模型（${settings.local_llm_model || ''}）流式生成笔记中…` : `云端 AI（${settings.ai_model || ''}）流式生成笔记中…`, error: '',
+      templateId: tpl.id || '',
     });
     this.emitNotesChanged('ai-start');
 
+    let lastStreamSave = 0;
+    let lastStreamFull = '';
+    let checkpoints = Array.isArray(resumeCheckpoints) ? [...resumeCheckpoints] : [];
+
     try {
-      const markdown = await ai.summarizeWithAI({
+      const result = await ai.summarizeStreaming({
         settings,
-        note,
+        note: prevNote,
+        mode,
+        templatePrompt: tpl.prompt,
+        compressedOnly: !!compressedOnly,
+        resumeCheckpoints: resumeCheckpoints || (checkpoints.some(Boolean) ? checkpoints : null),
+        sectionMarkdownTarget: sectionMarkdown || null,
+        signal: abortController.signal,
+        onChunk: (piece, full, showInEditor = true) => {
+          if (!showInEditor) return;
+          lastStreamFull = full;
+          const now = Date.now();
+          // 流式过程中每 800ms 落一次库防崩溃丢失，完成后统一精确写入
+          if (now - lastStreamSave > 800) {
+            lastStreamSave = now;
+            try {
+              db.run('UPDATE video_notes SET note_markdown = ?, updated_at = ? WHERE id = ?', [full, require('./time-utils').nowISO(), noteId]);
+            } catch (_) {}
+          }
+          this.onEvent('note-stream', { noteId, delta: piece, text: full, done: false, sectionOnly: !!sectionMarkdown });
+        },
         onProgress: (text, pct) => {
           vn.updateProgressFast(db, noteId, { status: 'summarizing', stage_text: text, progress: Number(pct) || 0.5 });
           this.emitProgress(noteId);
+          this.onEvent('note-stream-status', { noteId, text, percent: pct });
+        },
+        onCheckpoint: (arr) => {
+          checkpoints = arr;
+          this.upsertTaskRow(noteId, { checkpoint_json: JSON.stringify(arr) }, taskRowId);
+          db.saveNow();
         },
       });
-      const updated = vn.updateVideoNote(db, noteId, {
-        note_markdown: markdown,
-        summary_mode: 'ai',
+
+      const mergedMarkdown = result.markdown || lastStreamFull || prevNote.note_markdown;
+      const updatePatch = {
+        note_markdown: mergedMarkdown,
+        summary_mode: mode === 'local_llm' ? 'local_llm' : 'cloud_ai',
+        isEdited: false, // 标记为 AI 生成内容（用户后续手动编辑会置 isEdited=true）
         status: 'done',
         progress: 1,
-        stage_text: 'AI 笔记已生成（内容由大模型根据讲稿整理，请结合课程核对公式细节）',
+        stage_text: result.sectionOnly ? '已完成单章节重生成（其它章节保持不变）' : (mode === 'local_llm' ? '本地兼容接口流式笔记生成完成' : '云端 AI 流式笔记生成完成（内容由模型整理，请核对公式细节）'),
         error: '',
-      });
+      };
+      if (result.tags && result.tags.length && !result.sectionOnly) updatePatch.tags = result.tags;
+      const updated = vn.updateVideoNote(db, noteId, updatePatch);
+      this.upsertTaskRow(noteId, { status: 'done', progress: 1, checkpoint_json: '[]', finished_at: require('./time-utils').nowISO() }, taskRowId);
+      this.streamJobs.delete(noteId);
+      this.onEvent('note-stream', { noteId, done: true, text: mergedMarkdown, tags: updated.tags, sectionOnly: result.sectionOnly });
       this.emitNotesChanged('ai-done');
       db.saveNow();
       return updated;
     } catch (err) {
+      // 失败或中止时：绝不覆盖/删除已保存逐字稿；已生成的部分正文（lastStreamFull）保留到 note_markdown（若用户原本有笔记且本次失败在 map 阶段未产新稿，则保留原稿）
+      const keptNew = lastStreamFull && lastStreamFull.trim().length > 10 ? lastStreamFull : prevNote.note_markdown;
+      const wasAborted = !!err.aborted || abortController.signal.aborted || (checkpoints.length > 0 && err.completedCheckpoints);
       vn.updateVideoNote(db, noteId, {
-        status: prevStatus === 'summarizing' ? 'transcribed' : prevStatus,
-        stage_text: 'AI 总结未完成（逐字稿已保留）',
-        error: err.message,
+        note_markdown: keptNew,
+        status: wasAborted ? prevStatus : prevStatus,
+        stage_text: wasAborted
+          ? (checkpoints.length ? `已停止生成（已完成 ${checkpoints.filter(Boolean).length} 个分段已保存，可点「继续生成」从断点接着做）` : '已停止生成（已保留已生成的部分笔记与原逐字稿）')
+          : '笔记生成未完成（逐字稿已完整保留，可重试或改用本地整理）',
+        error: err.aborted ? '' : err.message,
       });
-      this.emitNotesChanged('ai-error');
+      this.upsertTaskRow(noteId, {
+        status: wasAborted ? 'paused' : 'error',
+        error: err.message || '',
+        checkpoint_json: JSON.stringify(err.completedCheckpoints || checkpoints),
+        finished_at: require('./time-utils').nowISO(),
+      }, taskRowId);
+      this.streamJobs.delete(noteId);
+      this.onEvent('note-stream', { noteId, done: true, aborted: !!err.aborted, error: err.aborted ? '' : err.message, text: keptNew });
+      this.emitNotesChanged(err.aborted ? 'ai-aborted' : 'ai-error');
       db.saveNow();
+      if (err.aborted) return vn.getVideoNote(db, noteId);
       throw err;
     }
+  }
+
+  /** 查询未完成 summary 任务的 checkpoint，用于断点继续生成（防重复扣费） */
+  getResumeSummaryCheckpoints(noteId) {
+    const rows = this.getTaskHistory(noteId).filter((t) => t.task_type === 'summary' && t.checkpoint_json && t.checkpoint_json !== '[]');
+    if (!rows.length) return null;
+    try {
+      const arr = JSON.parse(rows[0].checkpoint_json);
+      return Array.isArray(arr) && arr.some(Boolean) ? arr : null;
+    } catch (_) { return null; }
+  }
+
+  stopStreamingSummary(noteId) {
+    const job = this.streamJobs.get(noteId);
+    if (!job) return { stopped: false };
+    job.abortController.abort();
+    return { stopped: true };
+  }
+
+  getStreamingNoteIds() {
+    return [...this.streamJobs.keys()];
+  }
+
+  /** 为某个笔记单独重新生成一个章节（流式输出该章节后局部替换，其它章节不动） */
+  async regenerateNoteSection(noteId, { heading, mode = 'cloud_ai', confirmed = false, templateId = '' } = {}) {
+    const note = vn.getVideoNote(this.db, noteId);
+    if (!note) throw new Error('笔记不存在');
+    const split = vn.splitMarkdownSections(note.note_markdown || '');
+    const sec = split.sections.find((s) => s.heading === heading || s.heading.includes(String(heading || '').replace(/^#+\s*/, '')));
+    if (!sec) throw new Error('未找到指定的章节标题：' + heading);
+    return this.performStreamingSummary(noteId, { mode, confirmed, templateId, sectionMarkdown: sec.text });
   }
 
   performLocalSummary(noteId) {
     const note = vn.getVideoNote(this.db, noteId);
     if (!note) throw new Error('笔记不存在');
     if (!note.segments || note.segments.length === 0) {
-      // 允许没有 segments 但粘贴了文本的情况：若无 segments 也无法整理
       throw new Error('还没有逐字稿内容，请先转写或在逐字稿中输入文字。');
     }
-    const { markdown } = vn.buildLocalSummary({
+    const { markdown, tags } = vn.buildLocalSummary({
       title: note.title,
       subject: note.subject,
       chapter: note.chapter,
@@ -741,18 +1116,30 @@ class AsrManager {
     });
     const updated = vn.updateVideoNote(this.db, noteId, {
       note_markdown: markdown,
+      tags: tags && tags.length ? tags : note.tags,
+      isEdited: false,
       summary_mode: 'local',
       status: 'done',
       progress: 1,
-      stage_text: '已用本地离线规则重新整理（未联网）',
+      stage_text: '已用本地离线规则按 7 节模板整理（未联网，文字稿未外发）',
     });
     this.emitNotesChanged('local-done');
     return updated;
   }
 
   shutdown() {
-    if (this.current && this.current.child) {
-      try { this.current.child.kill(); } catch (_) {}
+    for (const task of this.activeTasks.values()) {
+      try { if (task.child) task.child.kill(); } catch (_) {}
+    }
+    this.activeTasks.clear();
+    this.queue = [];
+    this.current = null;
+    for (const job of this.streamJobs.values()) {
+      try { job.abortController.abort(); } catch (_) {}
+    }
+    this.streamJobs.clear();
+    for (const m of this.modelDownloads.values()) {
+      try { if (m.child) m.child.kill(); } catch (_) {}
     }
     if (this.install && this.install.child) {
       try { this.install.child.kill(); } catch (_) {}

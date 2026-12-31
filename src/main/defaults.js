@@ -163,6 +163,17 @@ const DEFAULT_SETTINGS = {
   auto_check_updates: true, // 启动后 20 秒自动静默检查
   auto_download_updates: false, // 发现新版本自动后台下载好（仍须用户确认才安装重启，绝不自动重启）
   ignored_update_version: '',
+  // 视频转录笔记模块 v3 设置
+  note_engine_mode: 'local_rule', // 笔记默认生成方式：local_rule 本地离线整理 | local_llm 本地模型（OpenAI 兼容接口） | cloud_ai 云端 API
+  local_llm_base_url: 'http://127.0.0.1:11434/v1', // 本地大模型标准 OpenAI 兼容接口（如 Ollama/LM Studio/vLLM）
+  local_llm_model: 'qwen2.5', // 本地模型名称
+  local_llm_api_key: '', // 本地接口鉴权 Key（通常 Ollama 可留空，导出备份自动脱敏）
+  note_template_id: '', // 默认笔记模板 ID（留空自动使用默认模板）
+  transcribe_concurrency: 1, // 转录队列并发数（默认 1，避免 CPU 占满）
+  transcribe_language: 'zh', // 识别语言：zh 中文 | auto 自动检测
+  online_download_quality: 'low_video', // 在线下载默认档位：low_video 低清带画面MP4（推荐，可播放联动） | audio_only 纯音频最省空间 | hd_video 720p 视频
+  online_auto_clean_temp: false, // 在线下载的临时视频在转录完成后是否自动删除
+  auto_save_draft: true, // 笔记编辑自动保存草稿
 };
 
 function buildDefaultPhases() {

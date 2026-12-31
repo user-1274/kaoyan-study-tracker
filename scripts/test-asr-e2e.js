@@ -73,7 +73,7 @@ async function main() {
     const segEvents = events.filter((e) => e.type === 'note-segment').length;
     console.log(`Streamed segment events to renderer: ${segEvents}`);
     if (finalNote.status !== 'done') throw new Error('转写未成功完成: ' + finalNote.error);
-    if (finalNote.segments.length === 0 || !finalNote.note_markdown.includes('核心要点')) throw new Error('逐字稿或笔记内容不完整');
+    if (finalNote.segments.length === 0 || !finalNote.note_markdown.includes('核心知识点')) throw new Error('逐字稿或笔记内容不完整');
     if (finalNote.segments.length !== segEvents) throw new Error(`逐字稿段落数与流式事件数不一致（重复入库）：DB=${finalNote.segments.length} 事件=${segEvents}`);
 
     console.log('✅ AsrManager 端到端集成测试全部通过！');

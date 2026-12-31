@@ -20,15 +20,30 @@ const TABLE_COLUMNS = {
   milestones: ['id', 'phase_id', 'content', 'completed', 'sort_order'],
   reminder_log: ['id', 'fire_key', 'title', 'body', 'kind', 'date', 'fired_at'],
   settings: ['key', 'value'],
-  video_notes: ['id', 'title', 'video_path', 'subject', 'chapter', 'block_id', 'start_offset', 'duration_limit', 'duration_seconds', 'status', 'progress', 'stage_text', 'segments', 'note_markdown', 'summary_mode', 'auto_summary', 'model_size', 'error', 'created_at', 'updated_at'],
+  video_notes: [
+    'id', 'title', 'video_path', 'subject', 'chapter', 'block_id', 'start_offset', 'duration_limit', 'duration_seconds',
+    'status', 'progress', 'stage_text', 'segments', 'note_markdown', 'summary_mode', 'auto_summary', 'model_size', 'error', 'created_at', 'updated_at',
+    'source_type', 'source_url', 'file_size', 'thumbnail_path', 'preview_path', 'language', 'engine', 'srt_path',
+    'tags', 'folder_name', 'study_session_id', 'word_count', 'is_edited', 'template_id', 'playback_pos', 'draft_markdown',
+    'deleted_at', 'task_meta', 'resume_from_sec', 'device_used',
+  ],
+  note_tasks: ['id', 'video_note_id', 'task_type', 'status', 'progress', 'speed_text', 'processed_sec', 'checkpoint_json', 'retry_count', 'error', 'started_at', 'finished_at', 'created_at', 'updated_at'],
+  note_templates: ['id', 'name', 'prompt', 'is_default', 'subject', 'is_builtin', 'created_at', 'updated_at'],
+  watched_folders: ['id', 'path', 'recursive', 'watch_enabled', 'last_scanned_at', 'created_at', 'updated_at'],
 };
 
-// 删除/插入顺序考虑外键（tasks 依赖 study_sessions）；video_notes 独立无外键
-const DELETE_ORDER = ['tasks', 'milestones', 'study_sessions', 'day_block_map', 'mistakes', 'checkins', 'blocks', 'phases', 'reminder_log', 'video_notes', 'settings'];
-const INSERT_ORDER = ['settings', 'blocks', 'phases', 'study_sessions', 'tasks', 'day_block_map', 'mistakes', 'checkins', 'milestones', 'reminder_log', 'video_notes'];
+// 删除/插入顺序考虑外键（tasks 依赖 study_sessions）；视频笔记相关表无外键强约束，按先主后子插入
+const DELETE_ORDER = [
+  'note_tasks', 'tasks', 'milestones', 'study_sessions', 'day_block_map', 'mistakes', 'checkins',
+  'blocks', 'phases', 'reminder_log', 'video_notes', 'note_templates', 'watched_folders', 'settings',
+];
+const INSERT_ORDER = [
+  'settings', 'blocks', 'phases', 'study_sessions', 'tasks', 'day_block_map', 'mistakes', 'checkins',
+  'milestones', 'reminder_log', 'video_notes', 'note_tasks', 'note_templates', 'watched_folders',
+];
 
 // 敏感键：导出备份时强制置空，恢复备份时保留本机已有值
-const SENSITIVE_SETTINGS_KEYS = ['ai_api_key', 'github_token'];
+const SENSITIVE_SETTINGS_KEYS = ['ai_api_key', 'github_token', 'local_llm_api_key'];
 
 function exportJSONData(db, nowMs = Date.now()) {
   const data = {};
@@ -78,13 +93,25 @@ function importJSONData(db, payload, nowMs = Date.now()) {
     for (const table of INSERT_ORDER) {
       const rows = payload.data[table] || [];
       const cols = TABLE_COLUMNS[table];
-      const placeholders = cols.map(() => '?').join(', ');
-      const sql = `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`;
       for (const row of rows) {
-        const vals = cols.map((c) => (row[c] === undefined ? null : row[c]));
+        // 仅插入该行实际包含的列：旧版本备份缺少的新列由数据库 DEFAULT 填充（向后兼容 v1/v2 备份）
+        const presentCols = cols.filter((c) => Object.prototype.hasOwnProperty.call(row, c));
+        if (!presentCols.length) continue;
+        const placeholders = presentCols.map(() => '?').join(', ');
+        const sql = `INSERT INTO ${table} (${presentCols.join(', ')}) VALUES (${placeholders})`;
+        const vals = presentCols.map((c) => (row[c] === undefined ? null : row[c]));
         db.exec(sql, vals);
       }
     }
+    // 恢复后把备份中处于“正在运行/排队”的任务标记为可手动继续的暂停状态，避免无进程却在跑
+    db.run(
+      "UPDATE note_tasks SET status = 'paused', updated_at = ? WHERE status IN ('queued','pending','downloading','extracting','transcribing','summarizing')",
+      [nowISO(nowMs)]
+    );
+    db.run(
+      "UPDATE video_notes SET status = 'paused', stage_text = '从备份恢复：上次任务未在运行，点击「继续转写」或重新生成', updated_at = ? WHERE status IN ('queued','extracting','transcribing','summarizing')",
+      [nowISO(nowMs)]
+    );
     // 恢复完成后回填本机原有 Key
     for (const [k, v] of Object.entries(localSensitive)) {
       if (v) db.setSetting(k, v);
@@ -176,6 +203,7 @@ function factoryReset(db, nowMs = Date.now()) {
     db.run('DELETE FROM day_block_map');
     db.run('DELETE FROM checkins');
     db.run('DELETE FROM mistakes');
+    db.run('DELETE FROM note_tasks');
     db.run('DELETE FROM video_notes');
     db.run('DELETE FROM milestones');
     db.run('DELETE FROM phases');

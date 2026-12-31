@@ -27,24 +27,49 @@ test.after(() => {
   }
 });
 
-test('数据库 v1 -> v2 增量迁移：保留原有学习数据并新建 video_notes 表', async () => {
+test('数据库 v1/v2 -> v3 增量迁移：保留原有学习记录与已有视频笔记，新增 v3 表与扩展列', async () => {
   const { db, dir } = await makeDb();
   try {
-    // 制造一条学习记录后回退到 v1 模拟老库
     const m = blocksSvc.createManualSession(db, { date: '2026-12-30', blockName: '高数', subject: '数学二', actualMinutes: 90 }, Date.now());
+    // 先造一篇 v2 时代的老视频笔记
+    const oldNote = vn.createVideoNote(db, { videoPath: 'D:/old/lecture.mp4', title: '老版本笔记保留测试', subject: '408', initialStatus: 'transcribed' });
+    // 模拟 v2 老库：删掉 v3 新建的三张表，删掉 v3 新增列所在的表重建为 v2 结构代价大，直接用 v1 结构 + v2 表验证双路径
+    db.db.run('DROP TABLE note_tasks');
+    db.db.run('DROP TABLE note_templates');
+    db.db.run('DROP TABLE watched_folders');
+    // 用 v2 原始建表 SQL 重建一张带老数据的 video_notes（模拟真实 v2 表结构）
     db.db.run('DROP TABLE video_notes');
-    db.db.run('PRAGMA user_version = 1');
+    db.db.run(`CREATE TABLE video_notes (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, video_path TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '408',
+      chapter TEXT NOT NULL DEFAULT '', block_id TEXT, start_offset INTEGER NOT NULL DEFAULT 0, duration_limit INTEGER,
+      duration_seconds REAL, status TEXT NOT NULL DEFAULT 'queued', progress REAL NOT NULL DEFAULT 0, stage_text TEXT NOT NULL DEFAULT '',
+      segments TEXT NOT NULL DEFAULT '[]', note_markdown TEXT NOT NULL DEFAULT '', summary_mode TEXT NOT NULL DEFAULT '',
+      auto_summary TEXT NOT NULL DEFAULT 'local', model_size TEXT NOT NULL DEFAULT 'base', error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    db.run("INSERT INTO video_notes (id, title, video_path, subject, status, note_markdown, created_at, updated_at) VALUES (?, ?, ?, ?, 'done', ?, ?, ?)", [oldNote.id, oldNote.title, oldNote.video_path, '408', '# 已保留的旧笔记', '2026-12-28T10:00:00', '2026-12-28T10:00:00']);
+    db.db.run('PRAGMA user_version = 2');
     db.saveNow();
     db.close();
 
     const db2 = await Database.open({ dataDir: dir });
     try {
       const uv = Number(Object.values(db2.get('PRAGMA user_version'))[0]);
-      assert.equal(uv, 2);
-      assert.equal(SCHEMA_VERSION, 2);
+      assert.equal(uv, 3);
+      assert.equal(SCHEMA_VERSION, 3);
       const s = blocksSvc.getSession(db2, m.id, Date.now());
       assert.equal(s.actual_seconds, 90 * 60);
-      assert.ok(db2.get('SELECT name FROM sqlite_master WHERE type = ? AND name = ?', ['table', 'video_notes']));
+      const kept = vn.getVideoNote(db2, oldNote.id);
+      assert.ok(kept, '升级后 v2 老视频笔记仍在');
+      assert.equal(kept.note_markdown, '# 已保留的旧笔记');
+      assert.deepEqual(kept.tags, [], '新增 tags 列有默认值');
+      assert.equal(kept.deleted_at, null);
+      for (const t of ['video_notes', 'note_tasks', 'note_templates', 'watched_folders']) {
+        assert.ok(db2.get('SELECT name FROM sqlite_master WHERE type = ? AND name = ?', ['table', t]), '表存在: ' + t);
+      }
+      const colNames = db2.all('PRAGMA table_info(video_notes)').map((r) => r.name);
+      for (const c of ['tags', 'folder_name', 'study_session_id', 'word_count', 'is_edited', 'playback_pos', 'draft_markdown', 'deleted_at', 'resume_from_sec', 'source_type', 'source_url']) {
+        assert.ok(colNames.includes(c), 'video_notes 含扩展列: ' + c);
+      }
     } finally { db2.close(); }
   } finally { try { db.close(); } catch (_) {} }
 });
@@ -97,8 +122,13 @@ test('本地离线规则整理：提取高频关键词、重点句与分节时�
   ];
   const r = vn.buildLocalSummary({ title: '泰勒公式求极限', subject: '数学二', chapter: '极限', segments });
   assert.ok(r.markdown.includes('# 泰勒公式求极限'));
-  assert.ok(r.markdown.includes('全文核心要点速览'));
-  assert.ok(r.markdown.includes('分段时间轴与要点'));
+  assert.ok(r.markdown.includes('一句话总结'));
+  assert.ok(r.markdown.includes('本节核心知识点'));
+  assert.ok(r.markdown.includes('要点提纲'));
+  assert.ok(r.markdown.includes('易错点与容易混淆'));
+  assert.ok(r.markdown.includes('待复习问题或自测题'));
+  assert.ok(r.markdown.includes('考研科目关联标签'));
+  assert.ok(r.markdown.includes('按时间顺序的要点提纲'));
   assert.ok(r.keywords.length > 0);
   assert.ok(r.markdown.includes('[00:') || r.markdown.includes('[0'));
   // 关键强调句应被抽取进要点

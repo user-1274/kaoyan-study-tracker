@@ -44,12 +44,12 @@
 > **安全保证**：脚本只把 Token 放在内存与请求头里发送给 GitHub，**绝不写入项目文件、绝不打印明文 Token**（日志中出现 Token 会自动替换为 `***TOKEN***`）；JSON 备份也不会导出 Token（`SENSITIVE_SETTINGS_KEYS` 已包含 `github_token`）。
 
 ### 可选参数
-- 默认仓库名 `kaoyan-study-tracker`、默认**私有（private）**；想公开仓库：`npm run github:sync -- --public`（或在 PowerShell 用 `node scripts/github-api-sync.js --public` 避开 npm 参数转义问题）。
+- 默认仓库名 `kaoyan-study-tracker`、默认**公开（public）**；如需改为私有：`npm run github:sync -- --private`。
 - 同步到指定已有仓库：`node scripts/github-api-sync.js --repo 用户名/仓库名`
 - 只推源码不发 Release、不上传 exe：`node scripts/github-api-sync.js --skip-release`
 
 脚本会自动完成：
-1. 校验 Token 身份；目标仓库不存在时自动创建（默认私有）。
+1. 校验 Token 身份；目标仓库不存在时自动创建（默认公开，加 `--private` 则创建私有）。
 2. 扫描本地 git 跟踪文件（自动排除 `node_modules`、`dist` 等），只上传内容有变化的文件 blob，生成增量 tree、commit 并更新 `main` 分支 ref（若远程有新提交会自动基于最新父提交重试，**不做强制覆盖**）。
 3. 把本地 `package.json` 的 `build.publish` 和 `src/main/build-info.json` 中的 GitHub 仓库地址更新为你的真实仓库，以后打包 `latest.yml` 会自动指向正确仓库。
 4. 创建（或更新）GitHub Release `v1.1.0`（或 `package.json` 当前版本），把 `CHANGELOG.md` 最新版本段落写入 Release 说明。
@@ -78,7 +78,8 @@
 ## 六、首次同步已完成（2026-12-31 实测）
 
 你的仓库已经建好并完成首次同步：
-- **私有仓库**：https://github.com/user-1274/kaoyan-study-tracker
+- **公开仓库**（已按用户要求从私有改为公开）：https://github.com/user-1274/kaoyan-study-tracker
+- **最新版本 v1.2.0（到点自动开始计时）**：https://github.com/user-1274/kaoyan-study-tracker/releases/tag/v1.2.0
 - **v1.1.0 Release（安装包下载页）**：https://github.com/user-1274/kaoyan-study-tracker/releases/tag/v1.1.0
 - 仓库内已包含全部源码与交接文档（87 个文件）；Release 下已上传安装版 exe、便携版 exe 和更新清单 `latest.yml` / `latest.json`。
 - 登录凭证未写入任何长期文件（临时令牌文件已在核验后删除）。以后如果你还想用 `gh` 命令行，可自己运行 `gh auth login` 登录。

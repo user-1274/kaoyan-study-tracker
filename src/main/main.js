@@ -24,7 +24,11 @@ const phasesSvc = require('./services/phases-service');
 const backupSvc = require('./services/backup-service');
 const vnSvc = require('./services/video-notes-service');
 const aiSvc = require('./services/ai-summary-service');
+const tplSvc = require('./services/note-template-service');
+const pdfSvc = require('./services/pdf-export');
 const { AsrManager } = require('./asr-manager');
+const { DownloadManager } = require('./download-manager');
+const librarySvc = require('./local-library-service');
 const { UpdaterManager } = require('./updater-manager');
 const tu = require('./time-utils');
 
@@ -44,6 +48,7 @@ let mainWindow = null;
 let tray = null;
 let db = null;
 let asrManager = null;
+let downloadManager = null;
 let updaterManager = null;
 let isQuitting = false;
 let tickCount = 0;
@@ -277,6 +282,8 @@ function createWindow() {
 
 function quitAppCleanly() {
   if (asrManager) { try { asrManager.shutdown(); } catch (_) {} }
+  if (downloadManager) { try { downloadManager.shutdown(); } catch (_) {} }
+  try { librarySvc.closeAllWatchers(); } catch (_) {}
   if (!db) { isQuitting = true; app.quit(); return; }
   try {
     // 退出前把正在运行的计时提交为已暂停，保留累计时长不丢失
@@ -707,10 +714,10 @@ function registerIpc() {
     vnSvc.deleteVideoNote(db, id);
     return true;
   });
-  wrapHandler('videos:startTranscribe', ({ id }) => asrManager.enqueueTranscription(id));
+  wrapHandler('videos:startTranscribe', ({ id, resume, forceFresh }) => asrManager.enqueueTranscription(id, { resume, forceFresh }));
   wrapHandler('videos:cancel', ({ id }) => asrManager.cancelTask(id));
   wrapHandler('videos:localSummary', ({ id }) => asrManager.performLocalSummary(id));
-  wrapHandler('videos:aiSummary', ({ id }) => asrManager.performAiSummary(id));
+  wrapHandler('videos:aiSummary', ({ id, confirmed, mode, templateId, compressedOnly }) => asrManager.performAiSummary(id, { confirmed, mode, templateId, compressedOnly }));
   wrapHandler('videos:promptPack', ({ id }) => {
     const n = vnSvc.getVideoNote(db, id);
     if (!n) throw new Error('笔记不存在');
@@ -777,6 +784,270 @@ function registerIpc() {
   wrapHandler('ai:presets', () => aiSvc.AI_PRESETS);
   wrapHandler('ai:test', ({ settings }) => aiSvc.testAIConnection(settings || db.getAllSettings()));
 
+  // ================= 视频笔记 v3 扩展 IPC =================
+
+  // 软删除、回收站与彻底删除
+  wrapHandler('videos:softDelete', ({ id }) => {
+    asrManager.cancelTask(id);
+    if (downloadManager) downloadManager.cancelDownload(id);
+    asrManager.stopStreamingSummary(id);
+    vnSvc.softDeleteVideoNote(db, id);
+    sendToRenderer('app:data-changed', {});
+    return true;
+  });
+  wrapHandler('videos:restore', ({ id }) => { vnSvc.restoreVideoNote(db, id); return true; });
+  wrapHandler('videos:purge', ({ id }) => { vnSvc.purgeVideoNote(db, id); return true; });
+  wrapHandler('videos:emptyTrash', () => ({ removed: vnSvc.emptyRecycleBin(db) }));
+
+  // 自动保存草稿（编辑停顿后写入 note_markdown 并同步 word_count，刷新/重启不丢失）
+  wrapHandler('videos:saveDraft', ({ id, markdown }) => {
+    const md = String(markdown == null ? '' : markdown);
+    const ts = tu.nowISO();
+    db.run('UPDATE video_notes SET note_markdown = ?, draft_markdown = ?, word_count = ?, is_edited = 1, updated_at = ? WHERE id = ?', [md, md, vnSvc.countWords(md), ts, id]);
+    // 防抖落盘由 scheduleSave 机制处理（db.run 内部已调 scheduleSave），这里每 2 秒强制 saveNow 一次由心跳兜底
+    const nowWc = vnSvc.countWords(md);
+    return { saved: true, savedAt: ts, wordCount: nowWc };
+  });
+
+  // 统一多格式导出（md / md_time / html / pdf / srt / vtt / txt）
+  wrapHandler('videos:export', async ({ id, format = 'md', withTranscript = false }) => {
+    const n = vnSvc.getVideoNote(db, id);
+    if (!n) throw new Error('笔记不存在');
+    const safeName = (n.title || '笔记').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+    const docDir = app.getPath('documents');
+    const presets = {
+      md: { ext: 'md', name: 'Markdown 笔记', title: '导出 Markdown 笔记' },
+      md_time: { ext: 'md', name: '带时间戳笔记', title: '导出带时间戳笔记' },
+      html: { ext: 'html', name: 'HTML 网页', title: '导出 HTML' },
+      pdf: { ext: 'pdf', name: 'PDF 文档', title: '导出 PDF 笔记' },
+      srt: { ext: 'srt', name: 'SRT 字幕', title: '导出 SRT 字幕文件' },
+      vtt: { ext: 'vtt', name: 'WebVTT 字幕', title: '导出 VTT 字幕文件' },
+      txt: { ext: 'txt', name: '带时间戳文本', title: '导出 TXT 文稿' },
+    };
+    const p = presets[format] || presets.md;
+    if (['srt', 'vtt', 'txt'].includes(format) && (!n.segments || !n.segments.length)) {
+      throw new Error('该笔记还没有逐字稿片段，无法导出字幕/文稿。');
+    }
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: p.title,
+      defaultPath: path.join(docDir, `${safeName}.${p.ext}`),
+      filters: [{ name: p.name, extensions: [p.ext] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+
+    if (format === 'pdf') {
+      await pdfSvc.exportNoteToPdf(n, res.filePath, { BrowserWindowClass: BrowserWindow, includeTranscript: withTranscript });
+    } else {
+      let content = '';
+      if (format === 'md') content = (n.note_markdown || n.draft_markdown || '');
+      else if (format === 'md_time') content = vnSvc.buildTimestampedNoteMarkdown(n, { withFullTranscript: true });
+      else if (format === 'html') content = vnSvc.buildNoteExportHtml(n, { includeTranscript: withTranscript, autoPrint: true });
+      else if (format === 'srt') content = '﻿' + vnSvc.buildSrt(n.segments);
+      else if (format === 'vtt') content = vnSvc.buildVtt(n.segments);
+      else if (format === 'txt') content = '﻿' + vnSvc.buildTimestampedTxt(n.segments);
+      fs.writeFileSync(res.filePath, content, 'utf8');
+    }
+    return { canceled: false, path: res.filePath };
+  });
+
+  // 获取可供 <video> 播放的 file:// 地址（优先已生成的预览 MP4）
+  wrapHandler('videos:getPlayableUrl', ({ id }) => {
+    const n = vnSvc.getVideoNote(db, id);
+    if (!n) return { ok: false, reason: '笔记不存在' };
+    const pathMod = require('path');
+    let playPath = '';
+    let usingPreview = false;
+    if (n.preview_path && fs.existsSync(n.preview_path)) { playPath = n.preview_path; usingPreview = true; }
+    else if (n.video_path && fs.existsSync(n.video_path)) { playPath = n.video_path; }
+    if (!playPath) {
+      return {
+        ok: false,
+        reason: n.source_type === 'url' && !n.video_path
+          ? '视频尚未下载完成，或下载的临时文件已被自动清理；笔记与文字稿不受影响。'
+          : '本地视频文件不存在（可能已被移动或删除）；笔记与文字稿仍可正常查看和编辑。',
+      };
+    }
+    const { pathToFileURL } = require('url');
+    return {
+      ok: true, url: pathToFileURL(playPath).href, path: playPath, usingPreview,
+      codecHint: '若浏览器内核不支持该视频编码（如 HEVC/H.265 或部分 MKV/FLV），可点击下方「生成流畅预览版」。',
+    };
+  });
+
+  // 后台生成可播放预览 MP4（PyAV 转码 H.264/mpeg4 + AAC，不改原视频）
+  wrapHandler('videos:buildPreview', ({ id }) => {
+    const n = vnSvc.getVideoNote(db, id);
+    if (!n || !n.video_path || !fs.existsSync(n.video_path)) throw new Error('原视频文件不存在，无法生成预览版');
+    startPreviewTranscodeTask(id, n.video_path);
+    return { started: true };
+  });
+
+  // 队列控制与状态
+  wrapHandler('videos:pauseTask', ({ id }) => asrManager.pauseTask(id));
+  wrapHandler('videos:resumeTask', ({ id }) => asrManager.resumeTask(id));
+  wrapHandler('videos:retryTask', ({ id, fromFresh }) => asrManager.retryTask(id, !!fromFresh));
+  wrapHandler('videos:queueInfo', () => ({
+    queue: [...asrManager.queue],
+    activeIds: [...asrManager.activeTasks.keys()],
+    streamingIds: asrManager.getStreamingNoteIds(),
+    concurrency: asrManager.getConcurrency(),
+    activeDownloads: downloadManager ? downloadManager.getActiveDownloads() : [],
+  }));
+  wrapHandler('videos:taskHistory', ({ id }) => asrManager.getTaskHistory(id));
+
+  // 本地目录扫描与监听
+  wrapHandler('videos:pickFolder', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, { title: '选择视频所在文件夹', properties: ['openDirectory'] });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    return { canceled: false, path: res.filePaths[0] };
+  });
+  wrapHandler('videos:pickFiles', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择一个或多个视频文件',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '视频文件', extensions: ['mp4', 'mkv', 'mov', 'avi', 'flv', 'webm', 'ts', 'm4v', 'mpg', 'mpeg', 'wmv'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    return { canceled: false, paths: res.filePaths };
+  });
+
+  wrapHandler('videos:libraryList', ({ filter }) => {
+    const f = filter || {};
+    const cache = librarySvc.readCache(app.getPath('userData'));
+    const res = librarySvc.decorateLibraryItems(db, app.getPath('userData'), Object.values(cache.files), f);
+    // 异步补齐尚未探测过时长/缩略图的条目
+    const needProbe = res.items.filter((it) => !it.missing && !it.probed).map((it) => it.path);
+    if (needProbe.length) probeLibraryPathsAsync(needProbe.slice(0, 60));
+    return { ...res, folders: librarySvc.listWatchedFolders(db) };
+  });
+
+  wrapHandler('videos:scanFolder', ({ folderPath, recursive = true, watchEnabled = false, filter = {} }) => {
+    const r = librarySvc.addFolderToLibrary(db, app.getPath('userData'), folderPath, { recursive, watchEnabled });
+    librarySvc.syncWatchers(db, app.getPath('userData'), onLibraryWatchFilesAdded);
+    probeLibraryPathsAsync(r.paths);
+    const cache = librarySvc.readCache(app.getPath('userData'));
+    const res = librarySvc.decorateLibraryItems(db, app.getPath('userData'), Object.values(cache.files), { groupBy: 'none', ...filter });
+    return { ...r, ...res, folders: librarySvc.listWatchedFolders(db) };
+  });
+
+  wrapHandler('videos:libraryAddFiles', ({ filePaths }) => {
+    const r = librarySvc.addManualFiles(db, app.getPath('userData'), filePaths || []);
+    probeLibraryPathsAsync(r.paths);
+    const cache = librarySvc.readCache(app.getPath('userData'));
+    return librarySvc.decorateLibraryItems(db, app.getPath('userData'), Object.values(cache.files), {});
+  });
+
+  wrapHandler('videos:libraryRemoveItems', ({ paths }) => librarySvc.removePathsFromCache(app.getPath('userData'), paths || []));
+  wrapHandler('videos:watchedFolders', () => librarySvc.listWatchedFolders(db));
+  wrapHandler('videos:updateFolderSetting', ({ folderId, recursive, watchEnabled }) => {
+    const r = librarySvc.setFolderSettings(db, folderId, { recursive, watchEnabled }, app.getPath('userData'), onLibraryWatchFilesAdded);
+    return { ...r, folders: librarySvc.listWatchedFolders(db) };
+  });
+  wrapHandler('videos:removeFolder', ({ folderId, alsoRemoveFiles }) => {
+    const r = librarySvc.removeFolderFromLibrary(db, app.getPath('userData'), folderId, !!alsoRemoveFiles);
+    librarySvc.syncWatchers(db, app.getPath('userData'), onLibraryWatchFilesAdded);
+    return r;
+  });
+
+  // 批量把勾选的视频加入转录队列
+  wrapHandler('videos:batchTranscribe', ({ paths = [], subject = '408', modelSize = '', autoSummary = 'local', chapter = '' }) => {
+    if (!Array.isArray(paths) || !paths.length) throw new Error('请先勾选至少一个视频文件');
+    const defaultModel = modelSize || db.getSetting('asr_model_size', 'base') || 'base';
+    const created = [];
+    const errors = [];
+    for (const p of paths) {
+      try {
+        // 如果同一文件已有正在队列/运行中的笔记则跳过重复添加
+        const exist = db.get("SELECT id FROM video_notes WHERE video_path = ? AND deleted_at IS NULL AND status IN ('queued','extracting','transcribing') LIMIT 1", [p]);
+        if (exist) { errors.push(`${path.basename(p)}：已在转写队列中`); continue; }
+        const n = vnSvc.createVideoNote(db, {
+          videoPath: p, subject: subject || '408', chapter,
+          modelSize: defaultModel, autoSummary: ['local', 'ai', 'none'].includes(autoSummary) ? autoSummary : 'local',
+          initialStatus: 'queued',
+        });
+        asrManager.enqueueTranscription(n.id, { forceFresh: true });
+        created.push(n.id);
+      } catch (e) { errors.push(`${path.basename(p)}：${e.message}`); }
+    }
+    sendToRenderer('app:data-changed', {});
+    return { queuedIds: created, count: created.length, errors };
+  });
+
+  // 在线视频 yt-dlp
+  wrapHandler('videos:ytdlpStatus', () => downloadManager.checkYtDlp());
+  wrapHandler('videos:installYtDlp', () => downloadManager.installYtDlp());
+  wrapHandler('videos:onlineParse', ({ url }) => downloadManager.parseInfo(url));
+  wrapHandler('videos:onlineDownload', ({ url, quality, subject, title, autoSummary, autoClean, autoTranscribe }) => downloadManager.startDownload({
+    url, quality, subject: subject || '408', title: title || '', autoSummary: autoSummary || 'local',
+    meta: { autoClean, autoTranscribe },
+  }));
+  wrapHandler('videos:onlineCancel', ({ id }) => downloadManager.cancelDownload(id));
+  wrapHandler('videos:onlineRetry', ({ id }) => downloadManager.retryDownload(id));
+  wrapHandler('videos:openDownloadsDir', async () => {
+    const dir = downloadManager ? downloadManager.downloadsDir : path.join(app.getPath('userData'), 'downloads');
+    fs.mkdirSync(dir, { recursive: true });
+    return shell.openPath(dir);
+  });
+
+  // 笔记模板 CRUD
+  wrapHandler('templates:list', () => tplSvc.listTemplates(db));
+  wrapHandler('templates:save', (tpl) => tplSvc.saveTemplate(db, tpl));
+  wrapHandler('templates:delete', ({ id }) => tplSvc.deleteTemplate(db, id));
+  wrapHandler('templates:resetBuiltins', () => { tplSvc.seedBuiltinTemplates(db); return tplSvc.listTemplates(db); });
+
+  // 流式总结、停止、单章节重生成与本地接口连接测试
+  wrapHandler('videos:streamSummary', ({ id, mode, confirmed, templateId, compressedOnly, resumeFromCheckpoint }) => {
+    const resumeCheckpoints = resumeFromCheckpoint ? asrManager.getResumeSummaryCheckpoints(id) : null;
+    return asrManager.performStreamingSummary(id, {
+      mode: mode || 'cloud_ai', confirmed: confirmed === true,
+      templateId: templateId || '', compressedOnly: !!compressedOnly,
+      resumeCheckpoints,
+    });
+  });
+  wrapHandler('videos:regenerateSection', ({ id, heading, mode, confirmed, templateId }) => asrManager.regenerateNoteSection(id, { heading, mode, confirmed, templateId }));
+  wrapHandler('videos:stopSummary', ({ id }) => asrManager.stopStreamingSummary(id));
+  wrapHandler('ai:testLocal', async ({ settings }) => {
+    const s = { ...(db ? db.getAllSettings() : {}), ...(settings || {}) };
+    const t0 = Date.now();
+    // 本地 OpenAI 兼容接口测试（允许空 Key，自动使用占位 ollama）
+    const text = await aiSvc.callChatCompletion({
+      baseUrl: s.local_llm_base_url,
+      apiKey: (s.local_llm_api_key && s.local_llm_api_key.trim()) || 'ollama',
+      model: s.local_llm_model,
+      messages: [{ role: 'user', content: '请只回复四个字：连接成功' }],
+      timeoutMs: 45000, maxTokens: 30, temperature: 0,
+    });
+    return { ok: true, latencyMs: Date.now() - t0, reply: text };
+  });
+
+  // 模型规格与下载/删除管理
+  wrapHandler('videos:models', () => ({
+    models: asrManager.getModelsStatus().map((m) => ({ ...m, downloadState: asrManager.modelDownloads.get(m.size) || null })),
+    modelsDir: asrManager.modelsDir,
+  }));
+  wrapHandler('videos:downloadModel', ({ size }) => asrManager.downloadModelStandalone(size));
+  wrapHandler('videos:cancelModelDownload', ({ size }) => asrManager.cancelModelDownload(size));
+  wrapHandler('videos:deleteModel', ({ size }) => asrManager.deleteModel(size));
+
+  // 与考研学习记录、错题本集成
+  wrapHandler('videos:listStudySessions', ({ date }) => {
+    const d = date || tu.todayStr();
+    return db.all('SELECT id, date, block_name, subject, category, planned_start, plan_minutes, actual_seconds, status FROM study_sessions WHERE date = ? ORDER BY planned_start ASC, created_at ASC', [d]);
+  });
+  wrapHandler('videos:addDurationToSession', ({ id, minutes, sessionId }) => {
+    const row = vnSvc.addNoteDurationToSession(db, id, minutes, sessionId || null);
+    sendToRenderer('app:data-changed', {});
+    return row;
+  });
+  wrapHandler('videos:questionsToMistakes', ({ id }) => {
+    const r = vnSvc.importQuestionsToMistakes(db, id);
+    sendToRenderer('app:data-changed', {});
+    return r;
+  });
+
   // ================= 软件更新 =================
   wrapHandler('updates:getState', () => updaterManager.getState());
   wrapHandler('updates:getSettings', () => updaterManager.getSettingsSummary());
@@ -805,6 +1076,135 @@ function registerIpc() {
     fs.mkdirSync(dir, { recursive: true });
     return shell.openPath(dir);
   });
+}
+
+// ================= 本地视频目录元数据异步探测 / 监听 / 预览转码辅助 =================
+function unpackedMainPy(name) {
+  let p = path.join(__dirname, name);
+  if (p.includes('app.asar')) p = p.replace('app.asar', 'app.asar.unpacked');
+  return p;
+}
+
+const probingPathsSet = new Set();
+let probeRunning = false;
+const probeQueuePaths = [];
+
+function probeLibraryPathsAsync(paths) {
+  for (const p of paths || []) {
+    if (!p || probingPathsSet.has(p)) continue;
+    // 跳过已探测过且在 5 分钟内的（libraryList 已过滤 probed，这里去重防并发重复入队）
+    probingPathsSet.add(p);
+    probeQueuePaths.push(p);
+  }
+  pumpProbeQueue();
+}
+
+function pumpProbeQueue() {
+  if (probeRunning || !probeQueuePaths.length || !db) return;
+  probeRunning = true;
+  const batch = probeQueuePaths.splice(0, 25);
+
+  (async () => {
+    try {
+      const pyInfo = await asrManager.resolveAsrPython();
+      if (!pyInfo || !pyInfo.ok) return;
+      const thumbDir = path.join(app.getPath('userData'), 'tools', 'thumbs');
+      const tmpJson = path.join(app.getPath('userData'), 'tools', `probe-task-${Date.now()}-${Math.random().toString(36).slice(2, 5)}.json`);
+      fs.mkdirSync(path.dirname(tmpJson), { recursive: true });
+      fs.writeFileSync(tmpJson, JSON.stringify({ files: batch, thumbDir, makeThumbs: true }), 'utf8');
+
+      const results = await new Promise((resolve) => {
+        const child = require('child_process').spawn(pyInfo.pythonExe, [unpackedMainPy('media_probe.py'), '--input-json', tmpJson], {
+          env: asrManager.childEnv(), windowsHide: true, cwd: app.getPath('userData'),
+        });
+        const items = [];
+        let buf = '';
+        child.stdout.on('data', (c) => {
+          buf += c.toString('utf8');
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            try {
+              const obj = JSON.parse(line);
+              if (obj.path) items.push(obj);
+            } catch (_) {}
+          }
+        });
+        child.on('error', () => resolve(items));
+        child.on('close', () => resolve(items));
+      });
+
+      try { fs.unlinkSync(tmpJson); } catch (_) {}
+      if (results.length && db) {
+        librarySvc.applyProbeResults(app.getPath('userData'), results);
+        sendToRenderer('video-notes:event', { type: 'library-probed', count: results.length });
+      }
+    } catch (_) {}
+  })().finally(() => {
+    for (const p of batch) probingPathsSet.delete(p);
+    probeRunning = false;
+    pumpProbeQueue();
+  });
+}
+
+function onLibraryWatchFilesAdded(newPaths) {
+  probeLibraryPathsAsync(newPaths);
+  sendToRenderer('video-notes:event', { type: 'library-files-added', paths: newPaths });
+}
+
+const previewJobs = new Map();
+function startPreviewTranscodeTask(noteId, inputPath) {
+  if (previewJobs.has(noteId)) return;
+  previewJobs.set(noteId, true);
+
+  (async () => {
+    try {
+      const pyInfo = await asrManager.resolveAsrPython();
+      if (!pyInfo || !pyInfo.ok) throw new Error('未找到可用的 Python 环境');
+      const outDir = path.join(app.getPath('userData'), 'preview-cache');
+      fs.mkdirSync(outDir, { recursive: true });
+      const outPath = path.join(outDir, `preview_${noteId}.mp4`);
+      const tmpJson = path.join(outDir, `transcode-task-${Date.now()}.json`);
+      fs.writeFileSync(tmpJson, JSON.stringify({ mode: 'transcode', input: inputPath, output: outPath, maxWidth: 960 }), 'utf8');
+
+      const res = await new Promise((resolve) => {
+        const child = require('child_process').spawn(pyInfo.pythonExe, [unpackedMainPy('media_probe.py'), '--input-json', tmpJson], {
+          env: asrManager.childEnv(), windowsHide: true,
+        });
+        let buf = '';
+        let errMsg = '';
+        child.stdout.on('data', (c) => {
+          buf += c.toString('utf8');
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            try {
+              const obj = JSON.parse(line);
+              if (obj.type === 'progress') sendToRenderer('video-notes:event', { type: 'preview-progress', noteId, percent: obj.percent || 0 });
+              else if (obj.type === 'error') errMsg = obj.message || '';
+            } catch (_) {}
+          }
+        });
+        child.on('error', (e) => resolve({ code: -1, err: e.message }));
+        child.on('close', (code) => resolve({ code, err: errMsg }));
+      });
+      try { fs.unlinkSync(tmpJson); } catch (_) {}
+      if (res.code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 1000) {
+        vnSvc.updateVideoNote(db, noteId, { previewPath: outPath });
+        sendToRenderer('video-notes:event', { type: 'preview-done', noteId, previewPath: outPath });
+      } else {
+        sendToRenderer('video-notes:event', { type: 'preview-error', noteId, message: res.err || '视频转码预览失败（原文件可能损坏）' });
+      }
+    } catch (e) {
+      sendToRenderer('video-notes:event', { type: 'preview-error', noteId, message: e.message });
+    } finally {
+      previewJobs.delete(noteId);
+    }
+  })();
 }
 
 function startHeartbeat() {
@@ -908,6 +1308,36 @@ async function bootstrapApp() {
     },
   });
 
+  // 在线视频下载管理器（yt-dlp），下载完成后自动入转写队列
+  downloadManager = new DownloadManager({
+    db,
+    userDataDir: app.getPath('userData'),
+    onEvent: (type, payload) => sendToRenderer('video-notes:event', { type, payload }),
+    onNotify: (info) => {
+      try {
+        const settings = db.getAllSettings();
+        if (settings.notify_system && Notification.isSupported()) {
+          const n = new Notification({ title: info.title, body: info.body, icon: iconPath(), silent: true });
+          n.on('click', () => { showMainWindow(); sendToRenderer('app:navigate', { page: 'videos' }); });
+          n.show();
+        }
+        sendToRenderer('app:reminder', {
+          kind: 'video-note', title: info.title, body: info.body, dnd: false,
+          settingsSnapshot: {
+            notify_banner: settings.notify_banner, notify_modal: false,
+            sound_enabled: settings.sound_enabled, sound_type: settings.sound_type, volume: settings.volume,
+          },
+        });
+      } catch (_) {}
+    },
+    onDownloaded: (noteId) => {
+      asrManager.enqueueTranscription(noteId);
+    },
+  });
+  asrManager.downloadManager = downloadManager;
+  // 恢复上次开启了「监听文件夹」的目录监听（新文件只进列表，不自动转录）
+  try { librarySvc.syncWatchers(db, app.getPath('userData'), onLibraryWatchFilesAdded); } catch (_) {}
+
   updaterManager = new UpdaterManager({
     db,
     userDataDir: app.getPath('userData'),
@@ -924,6 +1354,8 @@ async function bootstrapApp() {
         db.saveNow();
       } catch (_) {}
       try { if (asrManager) asrManager.shutdown(); } catch (_) {}
+      try { if (downloadManager) downloadManager.shutdown(); } catch (_) {}
+      try { librarySvc.closeAllWatchers(); } catch (_) {}
       try { if (updaterManager) updaterManager.cancelDownload(); } catch (_) {}
       try { if (tray) tray.destroy(); } catch (_) {}
       try { if (db) db.close(); } catch (_) {}
@@ -1191,7 +1623,7 @@ async function runSmokeTest() {
       App.state.vnSelectedId = summarized.id;
       await window.App.pages.videos.mount(document.getElementById('page-content'));
       return {
-        hasSummary: summarized.note_markdown.includes('核心要点'),
+        hasSummary: summarized.note_markdown.includes('核心知识点'),
         cardsRendered: document.querySelectorAll('[data-vn-id]').length,
         previewHtml: document.getElementById('vn-md-preview') ? document.getElementById('vn-md-preview').innerHTML.length : 0,
       };
@@ -1201,6 +1633,115 @@ async function runSmokeTest() {
   assert(vnCheck.hasSummary, '本地离线视频笔记整理生成成功');
   assert(vnCheck.cardsRendered >= 1 && vnCheck.previewHtml > 100, '视频笔记工作台与 Markdown 预览正常渲染');
   await shot('06b-视频笔记工作台-生成结果.png');
+
+  // 视频笔记 v3 扩展冒烟：三入口、本地目录扫描、播放器+三视图联动、模板
+  // 主进程准备本地目录扫描用的测试文件夹（隔离在 smoke 的 userData 下）
+  const scanDir = path.join(app.getPath('userData'), 'smoke-videos');
+  fs.mkdirSync(path.join(scanDir, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(scanDir, '数据结构-二叉树.mp4'), Buffer.from('fake mp4 header for scan test 1'));
+  fs.writeFileSync(path.join(scanDir, '数学-极限.mkv'), Buffer.from('fake mkv header for scan test 2'));
+  fs.writeFileSync(path.join(scanDir, '说明.txt'), 'not a video');
+  fs.writeFileSync(path.join(scanDir, 'sub', '英语-长难句.flv'), Buffer.from('fake flv content'));
+  // 若本机存在测试夹具 MP4，复制到隔离 userData 供真实播放器联动测试
+  const fixtureSrc = path.resolve(__dirname, '..', '..', 'tests', 'fixtures', 'cs408-lecture.mp4');
+  let realPlayablePath = '';
+  if (fs.existsSync(fixtureSrc)) {
+    realPlayablePath = path.join(app.getPath('userData'), 'real-lecture-play.mp4');
+    fs.copyFileSync(fixtureSrc, realPlayablePath);
+  }
+
+  const vn3Res = await mainWindow.webContents.executeJavaScript(`
+    (async () => {
+      const realVideo = ${JSON.stringify(realPlayablePath)};
+      const tpls = await window.api.noteTemplatesList();
+      const scanPath = ${JSON.stringify(scanDir)};
+      // 1. 递归扫描
+      const scanned = await window.api.videoScanFolder({ folderPath: scanPath, recursive: true, watchEnabled: false, filter: {} });
+      const scanCountOk = scanned.foundCount === 3; // 2 顶层 + 1 子目录（排除 .txt）
+      // 2. 主页三 Tab 与合规提示
+      window.App.state.vnSelectedId = null;
+      await window.switchPage('videos');
+      await window.App.pages.videos.mount(document.getElementById('page-content'));
+      const has3Tabs = !!document.querySelector('[data-vn3-hometab="local"]') && !!document.querySelector('[data-vn3-hometab="online"]') && !!document.querySelector('[data-vn3-hometab="library"]');
+      const localRowsCount = document.querySelectorAll('[data-lib-row-path]').length;
+      document.querySelector('[data-vn3-hometab="online"]').click();
+      await new Promise(r => setTimeout(r, 250));
+      const hasCompliance = document.body.innerText.includes('请仅转录你拥有版权或已获授权的视频');
+      document.querySelector('[data-vn3-hometab="local"]').click();
+      await new Promise(r => setTimeout(r, 250));
+
+      // 3. 构造带时间戳文稿与 7 节模板的笔记，测试详情联动视图
+      const c = await window.api.createVideoNote({ videoPath: realVideo || '', title: 'v3联动详情测试笔记', subject: '408', chapter: '二叉树', startNow: false });
+      await window.api.pasteVideoTranscript(c.id, '[00:05] 先序遍历是根左右，大家一定要记住顺序。\\n[00:20] 中序遍历是左根右，注意和先序区分。\\n[00:40] 易错点：非递归遍历时入栈后不要立即输出。\\n[01:05] 已知先序和中序可以唯一确定二叉树。');
+      await window.api.summarizeVideoLocal(c.id);
+      window.App.state.vnSelectedId = c.id;
+      window.App.state.vnTab = 'note';
+      await window.App.pages.videos.mount(document.getElementById('page-content'));
+      await new Promise(r => setTimeout(r, realVideo ? 1200 : 500));
+
+      const hasPlayerBox = !!document.getElementById('vn3-player-holder');
+      const hasExportSel = !!document.getElementById('vn3-export-fmt');
+      const secOptions = document.getElementById('vn3-sec-sel') ? document.getElementById('vn3-sec-sel').options.length : 0;
+      const tsChips = document.querySelectorAll('.ts-chip[data-seek-sec]').length;
+
+      // 切到全文转录与字幕视图测试
+      document.querySelector('[data-vn3-dtab="transcript"]').click();
+      await new Promise(r => setTimeout(r, 150));
+      const segRows = document.querySelectorAll('#vn3-seg-list .seg-row[data-seg-start]').length;
+      let playerDuration = 0;
+      let seekJumpedTime = 0;
+      if (realVideo) {
+        const vid = document.getElementById('vn3-player');
+        if (vid && vid.duration) playerDuration = vid.duration;
+        const firstRow = document.querySelector('#vn3-seg-list .seg-row[data-seg-start]');
+        if (firstRow) firstRow.click();
+        await new Promise(r => setTimeout(r, 250));
+        const vid2 = document.getElementById('vn3-player');
+        if (vid2) seekJumpedTime = vid2.currentTime;
+      }
+      document.querySelector('[data-vn3-dtab="subtitle"]').click();
+      await new Promise(r => setTimeout(r, 150));
+      const subRows = document.querySelectorAll('#vn3-seg-list .seg-row').length;
+      document.querySelector('[data-vn3-dtab="note"]').click();
+      await new Promise(r => setTimeout(r, 150));
+
+      // 关联学习区块与任务列表接口验证
+      const qInfo = await window.api.videoQueueInfo();
+
+      return {
+        playerDuration, seekJumpedTime,
+        tplOk: tpls.length >= 4,
+        scanCountOk, localRowsCount, has3Tabs, hasCompliance,
+        hasPlayerBox, hasExportSel, secOptions, tsChips, segRows, subRows,
+        concurrencyOk: qInfo && qInfo.concurrency >= 1,
+      };
+    })()
+  `);
+  report.vn3Check = vn3Res;
+  assert(vn3Res.tplOk, '笔记模板内置默认模板数量 >= 4');
+  assert(vn3Res.scanCountOk && vn3Res.localRowsCount === 3, '本地目录递归扫描正确过滤视频文件（含子目录）');
+  assert(vn3Res.has3Tabs && vn3Res.hasCompliance, '视频笔记主页三入口与版权合规提示正常显示');
+  assert(vn3Res.hasPlayerBox && vn3Res.hasExportSel, '左右分栏工作台包含播放器容器与多格式导出控件');
+  assert(vn3Res.tsChips >= 3 && vn3Res.secOptions >= 7, '笔记内时间戳跳转标签与单章节重生成下拉正常渲染');
+  assert(vn3Res.segRows === 4 && vn3Res.subRows >= 4, '全文转录与字幕三视图切换及文稿渲染正确');
+  assert(vn3Res.concurrencyOk, '任务队列信息接口正常（并发数默认 >= 1）');
+  if (realPlayablePath) {
+    assert(vn3Res.playerDuration > 50, `内嵌播放器成功加载本地 MP4 元数据（时长 ${vn3Res.playerDuration.toFixed(1)}s）`);
+    assert(Math.abs(vn3Res.seekJumpedTime - 5) < 3, `点击文稿行使视频跳转到对应时间点播放（跳转至 ${vn3Res.seekJumpedTime.toFixed(2)}s）`);
+  }
+  await shot('06c-视频详情播放器文稿联动工作台.png');
+
+  // 拍摄主页「本地视频」与「在线视频」入口截图用于验收
+  await mainWindow.webContents.executeJavaScript(`
+    (async () => {
+      window.App.state.vnSelectedId = null;
+      await window.switchPage('videos');
+      await window.App.pages.videos.mount(document.getElementById('page-content'));
+    })()
+  `);
+  await shot('06d-视频本地目录扫描列表.png');
+  await mainWindow.webContents.executeJavaScript(`document.querySelector('[data-vn3-hometab="online"]') && document.querySelector('[data-vn3-hometab="online"]').click()`);
+  await shot('06e-视频在线下载入口.png');
 
   // 切回首页验证后台计时持久化（刷新渲染进程后计时仍在）
   await mainWindow.webContents.executeJavaScript(`window.switchPage && window.switchPage('today')`);

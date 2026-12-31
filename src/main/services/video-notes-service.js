@@ -36,6 +36,10 @@ function parseClockToSec(str) {
   return parts[0] * 60 + parts[1];
 }
 
+function countWords(markdown) {
+  return String(markdown || '').replace(/\s+/g, '').length;
+}
+
 function decorate(row) {
   if (!row) return null;
   return {
@@ -45,16 +49,35 @@ function decorate(row) {
     duration_seconds: row.duration_seconds === null || row.duration_seconds === undefined ? null : Number(row.duration_seconds),
     progress: Number(row.progress || 0),
     segments: safeParseJSON(row.segments, []),
+    tags: Array.isArray(row.tags) ? row.tags : safeParseJSON(row.tags, []),
+    task_meta_obj: safeParseJSON(row.task_meta, {}),
+    is_edited: Number(row.is_edited || 0),
+    word_count: Number(row.word_count || 0),
+    playback_pos: Number(row.playback_pos || 0),
+    resume_from_sec: Number(row.resume_from_sec || 0),
     isActive: ACTIVE_STATUSES.includes(row.status),
   };
 }
 
 function listVideoNotes(db, filter = {}) {
-  let sql = 'SELECT * FROM video_notes WHERE 1 = 1';
+  const inTrash = filter.trash === true;
+  let sql = `SELECT * FROM video_notes WHERE ${inTrash ? 'deleted_at IS NOT NULL' : 'deleted_at IS NULL'}`;
   const params = [];
   if (filter.subject && filter.subject !== 'all') {
     sql += ' AND subject = ?';
     params.push(filter.subject);
+  }
+  if (filter.folder) {
+    sql += ' AND folder_name = ?';
+    params.push(filter.folder);
+  }
+  if (filter.dateFrom) {
+    sql += ' AND substr(created_at, 1, 10) >= ?';
+    params.push(filter.dateFrom);
+  }
+  if (filter.dateTo) {
+    sql += ' AND substr(created_at, 1, 10) <= ?';
+    params.push(filter.dateTo);
   }
   if (filter.statusGroup === 'active') {
     sql += " AND status IN ('queued','extracting','transcribing','summarizing')";
@@ -63,15 +86,21 @@ function listVideoNotes(db, filter = {}) {
   } else if (filter.statusGroup === 'error') {
     sql += " AND status IN ('error','cancelled')";
   }
-  const kw = String(filter.keyword || '').trim().toLowerCase();
-  sql += ' ORDER BY created_at DESC, rowid DESC';
+  sql += ' ORDER BY updated_at DESC, created_at DESC, rowid DESC';
   let rows = db.all(sql, params).map(decorate);
+  const kw = String(filter.keyword || '').trim().toLowerCase();
   if (kw) {
     rows = rows.filter((r) =>
-      r.title.toLowerCase().includes(kw) ||
-      (r.chapter || '').toLowerCase().includes(kw) ||
-      (r.note_markdown || '').toLowerCase().includes(kw)
+      String(r.title || '').toLowerCase().includes(kw) ||
+      String(r.chapter || '').toLowerCase().includes(kw) ||
+      String(r.video_path || '').toLowerCase().includes(kw) ||
+      String(r.source_url || '').toLowerCase().includes(kw) ||
+      JSON.stringify(r.tags || []).toLowerCase().includes(kw) ||
+      String(r.note_markdown || '').toLowerCase().includes(kw)
     );
+  }
+  if (filter.tag) {
+    rows = rows.filter((r) => (r.tags || []).includes(filter.tag));
   }
   return rows;
 }
@@ -117,6 +146,21 @@ function createVideoNote(db, input) {
       ts,
     ]
   );
+  // 写入扩展字段（v3 新增列）
+  const extra = {};
+  if (input.sourceType || input.source_type) extra.source_type = String(input.sourceType || input.source_type);
+  if (input.sourceUrl || input.source_url) extra.source_url = String(input.sourceUrl || input.source_url);
+  if (input.fileSize || input.file_size) extra.file_size = Number(input.fileSize || input.file_size);
+  if (input.tags !== undefined) extra.tags = JSON.stringify(Array.isArray(input.tags) ? input.tags : String(input.tags).split(/[,，]/).map((s) => s.trim()).filter(Boolean));
+  if (input.folderName || input.folder_name) extra.folder_name = String(input.folderName || input.folder_name);
+  if (input.studySessionId || input.study_session_id) extra.study_session_id = String(input.studySessionId || input.study_session_id);
+  if (input.language) extra.language = String(input.language);
+  if (input.thumbnailPath || input.thumbnail_path) extra.thumbnail_path = String(input.thumbnailPath || input.thumbnail_path);
+  if (input.durationSeconds || input.duration_seconds) extra.duration_seconds = Number(input.durationSeconds || input.duration_seconds);
+  if (Object.keys(extra).length) {
+    const { setSql, params } = patchFields(extra);
+    db.run(`UPDATE video_notes SET ${setSql} WHERE id = ?`, [...params, id]);
+  }
   db.saveNow();
   return getVideoNote(db, id);
 }
@@ -137,11 +181,18 @@ function updateVideoNote(db, id, patch) {
 
   const map = {};
   if (patch.title !== undefined) map.title = String(patch.title).trim() || '未命名笔记';
+  if (patch.video_path !== undefined || patch.videoPath !== undefined) map.video_path = String(patch.video_path ?? patch.videoPath ?? '');
   if (patch.subject !== undefined) map.subject = String(patch.subject).trim() || '其他';
   if (patch.chapter !== undefined) map.chapter = String(patch.chapter || '');
   if (patch.block_id !== undefined || patch.blockId !== undefined) map.block_id = patch.block_id ?? patch.blockId ?? null;
   if (patch.note_markdown !== undefined || patch.noteMarkdown !== undefined) {
     map.note_markdown = String(patch.note_markdown ?? patch.noteMarkdown ?? '');
+    map.draft_markdown = map.note_markdown;
+    map.word_count = countWords(map.note_markdown);
+    if (patch.isEdited !== false && patch.is_edited !== false && patch.fromStream !== true) map.is_edited = 1;
+  }
+  if (patch.isEdited !== undefined || patch.is_edited !== undefined) {
+    map.is_edited = (patch.isEdited ?? patch.is_edited) ? 1 : 0;
   }
   if (patch.summary_mode !== undefined || patch.summaryMode !== undefined) map.summary_mode = String(patch.summary_mode ?? patch.summaryMode);
   if (patch.auto_summary !== undefined || patch.autoSummary !== undefined) map.auto_summary = String(patch.auto_summary ?? patch.autoSummary);
@@ -153,6 +204,43 @@ function updateVideoNote(db, id, patch) {
   if (patch.duration_seconds !== undefined || patch.durationSeconds !== undefined) {
     const v = patch.duration_seconds ?? patch.durationSeconds;
     map.duration_seconds = v === null ? null : Number(v);
+  }
+
+  // v3 扩展字段映射（camelCase 与 snake_case 均兼容）
+  const pick = (camel, snake) => (patch[camel] !== undefined ? patch[camel] : patch[snake]);
+  const srcType = pick('sourceType', 'source_type');
+  if (srcType !== undefined) map.source_type = String(srcType || 'local');
+  const srcUrl = pick('sourceUrl', 'source_url');
+  if (srcUrl !== undefined) map.source_url = String(srcUrl || '');
+  const fSize = pick('fileSize', 'file_size');
+  if (fSize !== undefined) map.file_size = Number(fSize || 0);
+  const thumb = pick('thumbnailPath', 'thumbnail_path');
+  if (thumb !== undefined) map.thumbnail_path = String(thumb || '');
+  const prev = pick('previewPath', 'preview_path');
+  if (prev !== undefined) map.preview_path = String(prev || '');
+  const lang = patch.language;
+  if (lang !== undefined) map.language = String(lang || 'zh');
+  const srtP = pick('srtPath', 'srt_path');
+  if (srtP !== undefined) map.srt_path = String(srtP || '');
+  if (patch.tags !== undefined) {
+    const arr = Array.isArray(patch.tags) ? patch.tags : String(patch.tags || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    map.tags = JSON.stringify([...new Set(arr.map((s) => String(s).trim()).filter(Boolean))]);
+  }
+  const fld = pick('folderName', 'folder_name');
+  if (fld !== undefined) map.folder_name = String(fld || '');
+  if (patch.studySessionId !== undefined || patch.study_session_id !== undefined) map.study_session_id = patch.studySessionId ?? patch.study_session_id ?? null;
+  if (patch.templateId !== undefined || patch.template_id !== undefined) map.template_id = String(patch.templateId ?? patch.template_id ?? '');
+  const pbPos = pick('playbackPos', 'playback_pos');
+  if (pbPos !== undefined) map.playback_pos = Math.max(0, Number(pbPos) || 0);
+  const draft = pick('draftMarkdown', 'draft_markdown');
+  if (draft !== undefined) map.draft_markdown = String(draft || '');
+  if (patch.resumeFromSec !== undefined || patch.resume_from_sec !== undefined) map.resume_from_sec = Math.max(0, Number(patch.resumeFromSec ?? patch.resume_from_sec) || 0);
+  const devUsed = pick('deviceUsed', 'device_used');
+  if (devUsed !== undefined) map.device_used = String(devUsed || '');
+  if (patch.deletedAt !== undefined || patch.deleted_at !== undefined) map.deleted_at = patch.deletedAt ?? patch.deleted_at ?? null;
+  if (patch.taskMeta !== undefined || patch.task_meta !== undefined) {
+    const tm = patch.taskMeta ?? patch.task_meta;
+    map.task_meta = typeof tm === 'string' ? tm : JSON.stringify(tm || {});
   }
 
   // 直接更新 segments（来自逐字稿人工修正）
@@ -192,18 +280,32 @@ function appendSegmentFast(db, id, segmentsCache) {
 }
 
 function markInterruptedOnStartup(db) {
-  // 程序重启后，上次未跑完的任务（进程已死）恢复为可手动继续的状态，不丢失已产出的逐字稿
+  // 程序重启后，上次未跑完的任务（子进程已死）恢复为可手动断点继续的状态，不丢失已产出的逐字稿
   const ts = nowISO();
   db.run(
-    `UPDATE video_notes SET status = 'cancelled', stage_text = '程序重启，上次任务已中断，可在「笔记信息与操作」点「重新转写此视频」', updated_at = ?
-     WHERE status IN ('queued', 'extracting')`,
+    `UPDATE video_notes SET status = 'paused', stage_text = '程序重启，上次排队/下载任务已中断，可点「继续」重新加入队列', updated_at = ?
+     WHERE status IN ('queued', 'extracting', 'downloading')`,
     [ts]
   );
+  // 对转写中断的会话按已落盘 segments 最大 end 记录断点秒数，方便一键断点续转
+  const partialRows = db.all("SELECT id, segments FROM video_notes WHERE status = 'transcribing'");
+  for (const r of partialRows) {
+    const segs = safeParseJSON(r.segments, []);
+    const maxEnd = segs.reduce((m, s) => Math.max(m, Number(s.end) || 0), 0);
+    db.run(
+      "UPDATE video_notes SET status = 'paused', resume_from_sec = ?, stage_text = ?, updated_at = ? WHERE id = ?",
+      [maxEnd, segs.length > 0 ? `上次转写中途退出，已保留前 ${maxEnd.toFixed(0)} 秒共 ${segs.length} 段文稿，点击「继续转写」从断点接着识别` : '上次转写中途退出（尚无完整片段），可点「重新转写」', ts, r.id]
+    );
+  }
   db.run(
-    `UPDATE video_notes SET status = 'transcribed', progress = 1, stage_text = '上次转写中途退出，已保留已识别的逐字稿，可继续总结或重新转写', updated_at = ?
-     WHERE status IN ('transcribing', 'summarizing')`,
+    `UPDATE video_notes SET status = 'transcribed', progress = 1, stage_text = '上次生成笔记中途退出，逐字稿已完整保留，可重新生成笔记（不会丢失文稿）', updated_at = ?
+     WHERE status = 'summarizing'`,
     [ts]
   );
+  // 同步清理 note_tasks 中的假运行状态
+  try {
+    db.run("UPDATE note_tasks SET status = 'paused', updated_at = ? WHERE status IN ('queued','pending','downloading','extracting','transcribing','summarizing')", [ts]);
+  } catch (_) {}
   db.saveNow();
 }
 
@@ -281,56 +383,72 @@ function scoreSentence(sent, globalFreq) {
 }
 
 /**
- * 纯本地抽取式笔记：按时间窗口/话题切分 + 高频关键词 + 每节代表句提取 + 全文要点速览
+ * 纯本地抽取式笔记（7 节考研默认模板离线版）：严格输出提示词要求的 7 个标准小节
+ * 离线抽取式原理：2-gram 词频 + 强调语气词权重 + 时间分节；不联网、不编造讲稿外内容
  */
 function buildLocalSummary({ title = '视频笔记', subject = '', chapter = '', segments = [] }) {
   const segs = (segments || []).filter((s) => s.text && s.text.trim()).map((s) => ({ ...s, text: polishDomainText(s.text, subject) }));
   const fullText = segmentsToPlainText(segs);
-  const charCount = fullText.replace(/\s/g, '').length;
   const globalFreq = extractTerms(fullText);
 
-  // 提取高频关键词
   const keywords = [...globalFreq.entries()]
-    .filter(([, c]) => c >= 3)
+    .filter(([, c]) => c >= 2.2)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 14)
     .map(([k]) => k);
 
+  const tags = suggestLocalTags({ subject, chapter, keywords, fullText });
+
   if (!segs.length) {
     return {
-      markdown: `# ${title}\n\n> 暂无逐字稿内容，请先完成视频转写或粘贴讲稿。\n`,
+      markdown: `# ${title}\n\n> 暂无逐字稿内容，请先完成视频转写或粘贴讲稿。\n\n## 七、考研科目关联标签\n${tags.map((t) => '`' + t + '`').join(' ')}\n关联标签：${tags.join(', ')}`,
       keywords: [],
+      tags,
     };
   }
 
-  // 按 ~4 分钟窗口或长停顿（>15s）分节
+  // 候选句池（带出处时间与分数）
+  const sentencePool = [];
+  segs.forEach((s) => {
+    const parts = splitSentences(s.text);
+    const list = parts.length ? parts : [s.text.trim()];
+    for (const sent of list) {
+      sentencePool.push({ text: sent, start: s.start, end: s.end, score: scoreSentence(sent, globalFreq) });
+    }
+  });
+  const byScore = (arr) => [...arr].sort((a, b) => b.score - a.score);
+  const byTime = (arr) => [...arr].sort((a, b) => a.start - b.start);
+  // 去重选取 N 条（内容高度相似的只留一条）
+  const pickDistinct = (cands, limit) => {
+    const picked = [];
+    for (const c of cands) {
+      if (picked.some((p) => p.text === c.text || (c.text.includes(p.text.slice(0, 10)) && p.text.length < 25) || (p.text.includes(c.text.slice(0, 10)) && c.text.length < 25))) continue;
+      picked.push(c);
+      if (picked.length >= limit) break;
+    }
+    return picked;
+  };
+
+  const topOverall = byTime(pickDistinct(byScore(sentencePool), 10));
+
+  // 时间分段提纲（按 ~3 分钟或长停顿 >15s 分节）
   const chunks = [];
   let cur = null;
   for (const s of segs) {
     const prev = cur ? cur[cur.length - 1] : null;
     const gap = prev ? s.start - prev.end : 0;
     const span = cur ? s.end - cur[0].start : 0;
-    if (!cur || gap > 15 || span > 260) {
-      cur = [s];
-      chunks.push(cur);
-    } else {
-      cur.push(s);
-    }
+    if (!cur || gap > 15 || span > 200) { cur = [s]; chunks.push(cur); }
+    else cur.push(s);
   }
 
-  // 全文候选句（带出处时间）
-  const sentencePool = [];
-  segs.forEach((s) => {
-    const parts = splitSentences(s.text);
-    const list = parts.length ? parts : [s.text.trim()];
-    for (const sent of list) {
-      sentencePool.push({ text: sent, start: s.start, score: scoreSentence(sent, globalFreq) });
-    }
-  });
-  const topOverall = [...sentencePool]
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 12)
-    .sort((a, b) => a.start - b.start);
+  // 例题/公式/代码信号句
+  const codeFormulaPool = sentencePool.filter((c) => /[＝=×÷±∫∑√π]|\d+\s*[+\-*/^]\s*\d+|公式|定理|例\s*\d*|例题|算法|复杂度|O\s*\(|代码|int\s+|for\s*\(|函数f|行列式|矩阵/.test(c.text));
+  const formulaItems = pickDistinct(byScore(codeFormulaPool), 6);
+
+  // 易错点信号句
+  const trapPool = sentencePool.filter((c) => /易错|陷阱|混淆|注意|千万不要|不要|常错|误区|不能|不能.*就|只.*不能|前提|条件.*才/.test(c.text));
+  const trapItems = pickDistinct(byScore(trapPool), 6);
 
   const md = [];
   md.push(`# ${title}`);
@@ -339,40 +457,89 @@ function buildLocalSummary({ title = '视频笔记', subject = '', chapter = '',
   if (chapter) metaBits.push(`**章节/知识点**：${chapter}`);
   metaBits.push(`**整理方式**：本地离线规则整理（未联网）`);
   md.push(metaBits.join(' ｜ '));
-  md.push(`> 说明：本摘要由本地算法根据讲课高频词与强调语气自动抽取关键句生成，适合快速回顾框架。如需精炼成体系笔记，可点击「AI 总结」或复制提示词包给外部 AI。\n`);
 
-  md.push('## 一、全文核心要点速览');
-  if (topOverall.length) {
-    for (const item of topOverall) md.push(`- [${fmtTimestamp(item.start)}] ${item.text}`);
-  } else {
-    md.push('- （逐字稿较短，可直接查看下方分段内容）');
+  md.push('\n## 一、一句话总结');
+  const firstSummary = topOverall[0] ? topOverall[0].text.replace(/^[，。、\s]+/, '') : (fullText.slice(0, 60) + '…');
+  md.push(`本节围绕${chapter || keywords.slice(0, 2).join('、') || '核心主题'}展开讲解：${firstSummary.slice(0, 90)}${firstSummary.length > 90 ? '…' : ''}（[${topOverall[0] ? fmtTimestamp(topOverall[0].start) : '00:00'}]）`);
+
+  md.push('\n## 二、本节核心知识点');
+  for (const item of pickDistinct(byScore(sentencePool), 8)) {
+    md.push(`- [${fmtTimestamp(item.start)}] ${item.text}`);
   }
-
   if (keywords.length) {
-    md.push('\n## 二、高频核心词');
-    md.push(keywords.map((k) => `\`${k}\``).join('　'));
+    md.push(`\n**高频关键术语**：${keywords.slice(0, 10).map((k) => '`' + k + '`').join(' ')}`);
   }
 
-  md.push('\n## 三、分段时间轴与要点');
-  chunks.forEach((ck, idx) => {
+  md.push('\n## 三、按时间顺序的要点提纲');
+  chunks.forEach((ck) => {
     const from = fmtTimestamp(ck[0].start);
     const to = fmtTimestamp(ck[ck.length - 1].end);
-    const cand = ck
-      .flatMap((s) => {
-        const parts = splitSentences(s.text);
-        return (parts.length ? parts : [s.text]).map((t) => ({ text: t, score: scoreSentence(t, globalFreq) }));
-      })
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 4);
-    md.push(`\n### ${idx + 1}. ${from} – ${to}`);
-    if (cand.length) {
-      for (const c of cand) md.push(`- ${c.text}`);
-    } else {
-      md.push('- ' + ck.map((s) => s.text).join(' '));
-    }
+    const cand = pickDistinct(byScore(ck.map((s) => ({ text: s.text, start: s.start, score: scoreSentence(s.text, globalFreq) }))), 3);
+    md.push(`- **${from} – ${to}**（[${fmtTimestamp(ck[0].start)}]）`);
+    for (const c of cand) md.push(`  - ${c.text}`);
   });
 
-  return { markdown: md.join('\n'), keywords };
+  md.push('\n## 四、例题 / 算法 / 公式 / 代码片段');
+  if (formulaItems.length) {
+    for (const it of formulaItems) md.push(`- [${fmtTimestamp(it.start)}] ${it.text}`);
+  } else {
+    md.push('- 本节以概念讲解为主，逐字稿中未检测到明确的例题步骤或公式片段（复杂公式符号建议核对视频画面）。');
+  }
+
+  md.push('\n## 五、易错点与容易混淆的概念');
+  if (trapItems.length) {
+    for (const it of trapItems) md.push(`- [${fmtTimestamp(it.start)}] ${it.text}`);
+  } else {
+    md.push('- 讲稿中未明确出现「易错/陷阱」提示语；复习时请重点核对上方核心知识点中的适用条件。');
+  }
+
+  md.push('\n## 六、待复习问题或自测题');
+  const qWords = keywords.filter((w) => w.length >= 2).slice(0, 5);
+  const fallbackQ = ['本节的核心定义与适用条件是什么？', '笔记中标注的关键结论在什么前提下成立？', '老师强调的易错点具体错在哪里？'];
+  const questions = qWords.length
+    ? qWords.map((w) => `请解释「${w}」的核心含义，并说明它在解题中的应用条件或易错点。`)
+    : fallbackQ;
+  questions.slice(0, 5).forEach((q, i) => md.push(`${i + 1}. ${q}`));
+
+  md.push('\n## 七、考研科目关联标签');
+  md.push(tags.map((t) => '`' + t + '`').join(' ') + '\n');
+  md.push(`关联标签：${tags.join(', ')}`);
+
+  return { markdown: md.join('\n'), keywords, tags };
+}
+
+/** 根据科目与高频词生成考研三级关联标签，如 408-数据结构-二叉树、数学二-高等数学-极限 */
+function suggestLocalTags({ subject = '', chapter = '', keywords = [], fullText = '' } = {}) {
+  const sub = subject || '考研';
+  const domainMap = {
+    '408': '专业课',
+    '数学二': '高等数学',
+    '英语二': '英语',
+    '期末复习': '期末',
+  };
+  const subDomains = [
+    ['二叉树', '数据结构'], ['链表', '数据结构'], ['栈', '数据结构'], ['队列', '数据结构'], ['图', '数据结构'], ['排序', '数据结构'], ['哈希', '数据结构'], ['查找', '数据结构'],
+    ['进程', '操作系统'], ['线程', '操作系统'], ['死锁', '操作系统'], ['内存', '操作系统'], ['文件系统', '操作系统'],
+    ['Cache', '计组'], ['指令', '计组'], ['存储器', '计组'], ['TCP', '计网'], ['IP', '计网'], ['网络', '计网'],
+    ['极限', '高等数学'], ['无穷小', '高等数学'], ['洛必达', '高等数学'], ['导数', '高等数学'], ['泰勒', '高等数学'], ['积分', '高等数学'], ['微分', '高等数学'],
+    ['行列式', '线性代数'], ['矩阵', '线性代数'], ['特征值', '线性代数'], ['向量', '线性代数'], ['二次型', '线性代数'],
+    ['长难句', '语法'], ['词汇', '词汇'], ['词根', '词汇'], ['阅读', '阅读'],
+  ];
+  const domainHits = [];
+  for (const [kw, dom] of subDomains) {
+    if (fullText.includes(kw) && !domainHits.includes(dom)) domainHits.push(dom);
+  }
+  const mainDomain = domainHits[0] || domainMap[sub] || '综合';
+  const tags = [];
+  if (chapter) tags.push(`${sub}-${mainDomain}-${chapter.replace(/\s+/g, '').slice(0, 10)}`);
+  for (const k of keywords) {
+    if (k.length < 2 || /[的了是在我你他]/.test(k)) continue;
+    const t = `${sub}-${mainDomain}-${k}`.slice(0, 30);
+    if (!tags.includes(t)) tags.push(t);
+    if (tags.length >= 4) break;
+  }
+  if (!tags.length) tags.push(`${sub}-${mainDomain}-复习`);
+  return tags.slice(0, 4);
 }
 
 /** 按行贪心分块，不拆断句子行；单条超长行硬切 */
@@ -503,6 +670,406 @@ function polishDomainText(text, subject) {
   return s;
 }
 
+/* ================= v3 新增：软删除、导出（SRT/VTT/TXT/HTML/MD）、章节工具、考研集成 ================= */
+
+function softDeleteVideoNote(db, id) {
+  const ts = nowISO();
+  db.run("UPDATE video_notes SET deleted_at = ?, updated_at = ? WHERE id = ?", [ts, ts, id]);
+  db.saveNow();
+}
+
+function restoreVideoNote(db, id) {
+  const ts = nowISO();
+  db.run('UPDATE video_notes SET deleted_at = NULL, updated_at = ? WHERE id = ?', [ts, id]);
+  db.saveNow();
+}
+
+function deleteTasksForNote(db, noteId) {
+  try { db.run('DELETE FROM note_tasks WHERE video_note_id = ?', [noteId]); } catch (_) {}
+}
+
+function purgeVideoNote(db, id) {
+  deleteTasksForNote(db, id);
+  db.run('DELETE FROM video_notes WHERE id = ?', [id]);
+  db.saveNow();
+}
+
+function emptyRecycleBin(db) {
+  const rows = db.all('SELECT id FROM video_notes WHERE deleted_at IS NOT NULL');
+  for (const r of rows) deleteTasksForNote(db, r.id);
+  db.run('DELETE FROM video_notes WHERE deleted_at IS NOT NULL');
+  db.saveNow();
+  return rows.length;
+}
+
+function srtTimestamp(sec) {
+  const msTotal = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+  const ms = msTotal % 1000;
+  const s = Math.floor(msTotal / 1000) % 60;
+  const m = Math.floor(msTotal / 60000) % 60;
+  const h = Math.floor(msTotal / 3600000);
+  return `${pad2(h)}:${pad2(m)}:${pad2(s)},${String(ms).padStart(3, '0')}`;
+}
+
+function vttTimestamp(sec) {
+  return srtTimestamp(sec).replace(',', '.');
+}
+
+function buildSrt(segments) {
+  return (segments || []).map((s, i) =>
+    `${i + 1}\n${srtTimestamp(s.start)} --> ${srtTimestamp(Math.max(s.start + 0.1, s.end))}\n${String(s.text || '').trim()}\n`
+  ).join('\n');
+}
+
+function buildVtt(segments) {
+  const body = (segments || []).map((s) =>
+    `${vttTimestamp(s.start)} --> ${vttTimestamp(Math.max(s.start + 0.1, s.end))}\n${String(s.text || '').trim()}\n`
+  ).join('\n');
+  return `WEBVTT\n\n${body}`;
+}
+
+function buildTimestampedTxt(segments) {
+  return (segments || []).map((s) => {
+    const a = srtTimestamp(s.start).slice(0, 8);
+    const b = srtTimestamp(s.end).slice(0, 8);
+    return `[${a} -> ${b}] ${String(s.text || '').trim()}`;
+  }).join('\n');
+}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function inlineMd(s) {
+  let out = s;
+  out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  return out;
+}
+
+/** 纯 Node Markdown -> 排版良好的 HTML 子片段（先全量转义防注入，供导出 HTML / PDF 使用） */
+function renderMarkdownToHtmlFragment(md) {
+  const src = escapeHtml(md || '');
+  const lines = src.split(/\r?\n/);
+  const html = [];
+  let inCode = false;
+  let codeBuf = [];
+  let listType = null;
+  let inTable = false;
+
+  const closeList = () => { if (listType) { html.push(`</${listType}>`); listType = null; } };
+  const closeTable = () => { if (inTable) { html.push('</tbody></table>'); inTable = false; } };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^```/.test(line.trim())) {
+      if (inCode) {
+        html.push(`<pre><code>${codeBuf.join('\n')}</code></pre>`);
+        codeBuf = [];
+        inCode = false;
+      } else {
+        closeList(); closeTable();
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+
+    const t = line.trim();
+    if (!t) { closeList(); closeTable(); continue; }
+
+    // 表格行
+    if (/^\|(.+)\|$/.test(t)) {
+      const cells = t.slice(1, -1).split('|').map((c) => c.trim());
+      if (cells.every((c) => /^:?-{2,}:?$/.test(c))) continue; // 分隔行跳过
+      if (!inTable) {
+        closeList();
+        // 判断下一行是不是分隔行，是则当前行作为表头
+        const nextLine = (lines[i + 1] || '').trim();
+        const isHeader = /^\|(.+)\|$/.test(nextLine) && nextLine.slice(1, -1).split('|').every((c) => /^:?-{2,}:?$/.test(c.trim()));
+        if (isHeader) {
+          html.push('<table><thead><tr>' + cells.map((c) => `<th>${inlineMd(c)}</th>`).join('') + '</tr></thead><tbody>');
+          inTable = 'with-thead';
+          i++; // 跳过分隔行
+          continue;
+        } else {
+          html.push('<table><tbody>');
+          inTable = true;
+        }
+      }
+      html.push('<tr>' + cells.map((c) => `<td>${inlineMd(c)}</td>`).join('') + '</tr>');
+      continue;
+    } else {
+      closeTable();
+    }
+
+    const h = t.match(/^(#{1,4})\s+(.+)$/);
+    if (h) {
+      closeList();
+      const lv = h[1].length;
+      html.push(`<h${lv}>${inlineMd(h[2])}</h${lv}>`);
+      continue;
+    }
+    if (/^(-{3,}|\*{3,})$/.test(t)) { closeList(); html.push('<hr/>'); continue; }
+    if (t.startsWith('&gt;')) {
+      closeList();
+      html.push(`<blockquote>${inlineMd(t.replace(/^&gt;\s*/, ''))}</blockquote>`);
+      continue;
+    }
+    const ul = t.match(/^[-*]\s+(.+)$/);
+    if (ul) {
+      closeTable();
+      if (listType !== 'ul') { closeList(); html.push('<ul>'); listType = 'ul'; }
+      html.push(`<li>${inlineMd(ul[1])}</li>`);
+      continue;
+    }
+    const ol = t.match(/^\d+[.)]\s+(.+)$/);
+    if (ol) {
+      closeTable();
+      if (listType !== 'ol') { closeList(); html.push('<ol>'); listType = 'ol'; }
+      html.push(`<li>${inlineMd(ol[1])}</li>`);
+      continue;
+    }
+    closeList();
+    html.push(`<p>${inlineMd(t)}</p>`);
+  }
+  if (inCode) html.push(`<pre><code>${codeBuf.join('\n')}</code></pre>`);
+  closeList();
+  closeTable();
+  return html.join('\n');
+}
+
+function buildNoteExportHtml(note, { includeTranscript = false, autoPrint = false } = {}) {
+  const segsText = segmentsToTimestampedText(note.segments || []);
+  const transcriptAppend = includeTranscript
+    ? `<h2>附录：带时间戳完整文稿</h2><pre style="white-space:pre-wrap;line-height:1.65">${escapeHtml(segsText || '（无文稿）')}</pre>`
+    : '';
+  const bodyHtml = renderMarkdownToHtmlFragment(note.note_markdown || note.draft_markdown || '');
+  const tagsStr = (note.tags || []).map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join(' ');
+  const srcName = note.source_url ? escapeHtml(note.source_url) : escapeHtml(note.video_path || '');
+  return `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8" />
+<title>${escapeHtml(note.title)}</title>
+<style>
+  body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; color: #1f2937; max-width: 860px; margin: 28px auto; padding: 0 26px; line-height: 1.75; font-size: 14px; }
+  h1 { font-size: 24px; border-bottom: 2px solid #4f46e5; padding-bottom: 10px; }
+  h2 { font-size: 19px; color: #4338ca; margin-top: 24px; border-left: 4px solid #4f46e5; padding-left: 10px; page-break-after: avoid; }
+  h3 { font-size: 16px; margin-top: 16px; page-break-after: avoid; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; }
+  th, td { border: 1px solid #cbd5e1; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; }
+  code { font-family: Consolas, monospace; background: #f1f5f9; padding: 1px 4px; border-radius: 3px; }
+  pre { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px; overflow-x: auto; }
+  pre code { background: transparent; padding: 0; }
+  blockquote { border-left: 4px solid #f59e0b; background: #fffbeb; margin: 10px 0; padding: 8px 12px; color: #4b5563; }
+  .meta { color: #6b7280; font-size: 12.5px; margin-bottom: 16px; }
+  .tag { display: inline-block; background: #eef2ff; color: #4338ca; border-radius: 4px; padding: 1px 7px; margin-right: 5px; font-size: 12px; }
+  @media print { body { margin: 0; } .no-print { display: none; } }
+</style></head>
+<body>
+  ${autoPrint ? '<div class="no-print" style="background:#eef2ff;padding:8px 12px;border-radius:6px;margin-bottom:12px">提示：在浏览器按 Ctrl+P 可另存为 PDF，或在软件内直接点击「导出 PDF」。</div>' : ''}
+  <h1>${escapeHtml(note.title)}</h1>
+  <div class="meta">来源：${srcName || '手动粘贴文本'}<br/>科目：${escapeHtml(note.subject || '')} ${note.chapter ? ' ｜ 章节：' + escapeHtml(note.chapter) : ''} ｜ 字数：${note.word_count || countWords(note.note_markdown)} ｜ 导出时间：${nowISO().replace('T', ' ').slice(0, 19)}<br/>${tagsStr}</div>
+  <hr/>
+  ${bodyHtml || '<p><i>（暂无笔记正文）</i></p>'}
+  ${transcriptAppend}
+  ${autoPrint ? '<script>window.onload = function(){ setTimeout(function(){ window.print(); }, 300); };</script>' : ''}
+</body></html>`;
+}
+
+function buildTimestampedNoteMarkdown(note, { withFullTranscript = true } = {}) {
+  const body = note.note_markdown || note.draft_markdown || '';
+  const extra = withFullTranscript ? `\n\n---\n\n## 附：完整带时间戳逐字稿\n\n\`\`\`text\n${segmentsToTimestampedText(note.segments || []) || '（无文稿）'}\n\`\`\`\n` : '';
+  return `${body}${extra}`;
+}
+
+/** 按二级标题（## ）切分 Markdown（若没有二级标题则按三级 ### 切分） */
+function splitMarkdownSections(markdown) {
+  const lines = String(markdown || '').split('\n');
+  let levelPrefix = '## ';
+  if (!lines.some((l) => l.startsWith('## ')) && lines.some((l) => l.startsWith('### '))) levelPrefix = '### ';
+
+  const sections = [];
+  let introLines = [];
+  let cur = null;
+
+  for (const line of lines) {
+    if (line.startsWith(levelPrefix)) {
+      if (cur) sections.push(cur);
+      cur = { heading: line.trim(), lines: [line] };
+    } else {
+      if (cur) cur.lines.push(line);
+      else introLines.push(line);
+    }
+  }
+  if (cur) sections.push(cur);
+  return {
+    intro: introLines.join('\n'),
+    sections: sections.map((s, i) => ({ index: i, heading: s.heading, text: s.lines.join('\n').trim() })),
+  };
+}
+
+/** 局部替换指定章节（index 或标题匹配），不改动其它章节 */
+function replaceMarkdownSection(markdown, target, newSectionText) {
+  const prefix = (() => {
+    const lines = String(markdown || '').split('\n');
+    if (!lines.some((l) => l.startsWith('## ')) && lines.some((l) => l.startsWith('### '))) return '### ';
+    return '## ';
+  })();
+  const split = splitMarkdownSections(markdown);
+  let idx = -1;
+  if (typeof target === 'number') idx = target;
+  else if (typeof target === 'string') {
+    const tTrim = target.trim();
+    const tFirstLine = tTrim.split('\n')[0].trim();
+    idx = split.sections.findIndex((s) => s.text.trim() === tTrim)
+      || split.sections.findIndex((s) => s.heading === tFirstLine || s.heading === tTrim || (tFirstLine.startsWith('#') && s.heading === tFirstLine));
+    if (idx === undefined || idx === null) idx = -1;
+    if (idx < 0 && tFirstLine) idx = split.sections.findIndex((s) => s.heading.includes(tFirstLine.replace(/^#+\s*/, '')) && tFirstLine.includes(s.heading.replace(/^#+\s*/, '')));
+  }
+
+  const cleanNew = String(newSectionText || '').trim();
+  if (!cleanNew) throw new Error('重新生成的章节内容为空，已保留原章节未做替换。');
+
+  if (idx < 0 || idx >= split.sections.length) {
+    // 若章节不存在则追加为新章节
+    const heading = cleanNew.startsWith('#') ? '' : prefix + String(target || '补充章节');
+    return (String(markdown || '').trimEnd() + `\n\n${heading ? heading + '\n' : ''}${cleanNew.replace(new RegExp('^' + prefix.trim() + '\\s+'), '')}\n`);
+  }
+  const newBody = cleanNew.startsWith('#')
+    ? cleanNew
+    : `${split.sections[idx].heading}\n\n${cleanNew.replace(new RegExp('^' + prefix.trim() + '\\s+[^\\n]*\\n*'), '')}`;
+
+  const parts = split.sections.map((s, i) => (i === idx ? newBody : s.text));
+  const out = [split.intro.trim(), ...parts].filter((s) => s && s.trim()).join('\n\n');
+  return out + '\n';
+}
+
+/** 为单章节重生成筛选相关文稿片段（优先该章节内出现的时间戳区间，其次关键词相关度） */
+function pickTranscriptForSection(segments, sectionMarkdown) {
+  const segs = segments || [];
+  if (!segs.length) return [];
+  const tsMatches = [...String(sectionMarkdown || '').matchAll(/(\d{1,2}):(\d{2})(?::(\d{2}))?/g)];
+  const tsList = [];
+  for (const m of tsMatches) {
+    const sec = m[3] !== undefined ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : Number(m[1]) * 60 + Number(m[2]);
+    if (sec >= 0 && sec < 24 * 3600) tsList.push(sec);
+  }
+  if (tsList.length) {
+    const minT = Math.max(0, Math.min(...tsList) - 20);
+    const maxT = Math.max(...tsList) + 25;
+    let near = segs.filter((s) => Number(s.end) >= minT && Number(s.start) <= maxT);
+    if (!near.length) {
+      // 窗口内暂无片段时适度扩大前后 60 秒，仍不回退到全文
+      near = segs.filter((s) => Number(s.end) >= minT - 60 && Number(s.start) <= maxT + 60);
+    }
+    if (!near.length) {
+      // 极端情况：按距离章节最早时间戳最近的最多 15 条片段
+      const targetT = tsList[0];
+      return [...segs].sort((a, b) => Math.abs(Number(a.start) - targetT) - Math.abs(Number(b.start) - targetT)).slice(0, 15).sort((a, b) => Number(a.start) - Number(b.start));
+    }
+    return near;
+  }
+  // 无时间戳：按章节内关键词匹配度挑选片段
+  const freq = extractTerms(sectionMarkdown);
+  const scored = segs.map((s) => {
+    let sc = 0;
+    for (const [k] of extractTerms(s.text).entries()) sc += freq.get(k) || 0;
+    return { s, sc };
+  });
+  const pos = scored.filter((x) => x.sc > 0).sort((a, b) => b.sc - a.sc);
+  if (pos.length < 5) return segs.slice(0, Math.min(segs.length, 80));
+  const chosen = new Set(pos.slice(0, Math.max(20, Math.ceil(segs.length * 0.5))).map((x) => x.s));
+  return segs.filter((s) => chosen.has(s));
+}
+
+/** 从 Markdown 解析标签（优先「关联标签：」行，其次第七节下反引号标签） */
+function extractTagsFromMarkdown(markdown, subject = '') {
+  const md = String(markdown || '');
+  const m1 = md.match(/关联标签[：:]\s*([^\n]+)/);
+  if (m1) {
+    return m1[1].replace(/[`#*]/g, '').split(/[,，、\s]+/).map((s) => s.trim()).filter((s) => s && s.length <= 40).slice(0, 8);
+  }
+  const m2 = md.match(/(?:##\s*七[^\n]*关联标签[^\n]*\n)([\s\S]{0,500})/);
+  if (m2) {
+    const tick = [...m2[1].matchAll(/`([^`]+)`/g)].map((m) => m[1].trim()).filter(Boolean);
+    if (tick.length) return tick.slice(0, 8);
+  }
+  if (subject) {
+    const { suggestLocalTags } = module.exports;
+    const keywords = [...extractTerms(md.replace(/\s+/g, '')).entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k);
+    return suggestLocalTags({ subject, keywords, fullText: md }).slice(0, 3);
+  }
+  return [];
+}
+
+/** 提取「待复习问题/自测题」章节的题目文本（自动跳过参考答案部分） */
+function extractQuestionsFromNote(markdown) {
+  const md = String(markdown || '');
+  const sec = splitMarkdownSections(md).sections.find((s) => /(待复习|自测|复习问题|测试题)/.test(s.heading));
+  if (!sec) return [];
+  const lines = sec.text.split('\n');
+  const qs = [];
+  for (let line of lines) {
+    line = line.trim();
+    if (/^(#{1,4}\s*)?(参考)?答案|参考答案|解析[:：]?$/.test(line)) break;
+    if (/^#{1,4}\s+/.test(line)) continue; // 跳过标题
+    const m = line.match(/^(?:\d+[.、)]|[-*•])\s*(.+)$/);
+    if (m) {
+      let q = m[1].replace(/（?\(?答案[:：][\s\S]*$/, '').replace(/\*\*/g, '').trim();
+      // 去掉自测题括号里的附带答案行
+      if (q.length >= 6) qs.push(q);
+    }
+  }
+  return [...new Set(qs)].slice(0, 30);
+}
+
+/** 将笔记待复习问题一键导入错题/复习清单 */
+function importQuestionsToMistakes(db, noteId, options = {}) {
+  const note = getVideoNote(db, noteId);
+  if (!note) throw new Error('视频笔记不存在');
+  const qs = extractQuestionsFromNote(note.note_markdown || '');
+  if (!qs.length) throw new Error('未在当前笔记中识别到「待复习问题 / 自测题」条目（需在该小节用编号 1. 或 - 列出问题）');
+  const mistakesSvc = require('./mistakes-service');
+  const created = [];
+  for (const q of qs) {
+    const row = mistakesSvc.saveMistake(db, {
+      subject: note.subject || '408',
+      chapter: note.chapter || note.title,
+      description: `[来自视频笔记自测] ${q}`,
+      solution: `回看视频笔记《${note.title}》核对原话与推导。来源文件/链接：${note.video_path || note.source_url || '本地笔记'}`,
+      intervals: options.intervals || [1, 3, 7],
+    });
+    created.push(row.id);
+  }
+  return { count: created.length, ids: created };
+}
+
+/** 把「看课/转录/整理笔记」耗时计入关联学习记录的实际学习时长 */
+function addNoteDurationToSession(db, noteId, minutes, sessionId = null) {
+  const note = getVideoNote(db, noteId);
+  if (!note) throw new Error('视频笔记不存在');
+  const sid = sessionId || note.study_session_id;
+  if (!sid) throw new Error('请先在笔记中关联一个学习区块记录（study_session_id）');
+  const mins = Number(minutes);
+  if (!Number.isFinite(mins) || mins <= 0 || mins > 1440) throw new Error('计入时长需为 0~1440 之间的有效分钟数');
+  const row = db.get('SELECT * FROM study_sessions WHERE id = ?', [sid]);
+  if (!row) throw new Error('未找到所选学习记录，请重新关联');
+
+  const ts = nowISO();
+  const noteStr = `视频笔记《${note.title}》整理/看课计入 ${Math.round(mins)} 分钟`;
+  const review = row.review ? `${row.review}；${noteStr}` : noteStr;
+  db.run(
+    "UPDATE study_sessions SET actual_seconds = ?, is_manual = 1, review = ?, updated_at = ? WHERE id = ?",
+    [Number(row.actual_seconds || 0) + Math.round(mins * 60), review, ts, sid]
+  );
+  if (!note.study_session_id) db.run('UPDATE video_notes SET study_session_id = ?, updated_at = ? WHERE id = ?', [sid, ts, noteId]);
+  db.saveNow();
+  return db.get('SELECT * FROM study_sessions WHERE id = ?', [sid]);
+}
+
 module.exports = {
   polishDomainText,
   parsePastedTranscript,
@@ -520,7 +1087,30 @@ module.exports = {
   segmentsToTimestampedText,
   segmentsToPlainText,
   buildLocalSummary,
+  suggestLocalTags,
   chunkTranscriptText,
   buildAIPrompt,
   buildExternalPromptPack,
+  countWords,
+  softDeleteVideoNote,
+  restoreVideoNote,
+  purgeVideoNote,
+  emptyRecycleBin,
+  deleteTasksForNote,
+  buildSrt,
+  buildVtt,
+  buildTimestampedTxt,
+  srtTimestamp,
+  vttTimestamp,
+  escapeHtml,
+  renderMarkdownToHtmlFragment,
+  buildNoteExportHtml,
+  buildTimestampedNoteMarkdown,
+  splitMarkdownSections,
+  replaceMarkdownSection,
+  pickTranscriptForSection,
+  extractTagsFromMarkdown,
+  extractQuestionsFromNote,
+  importQuestionsToMistakes,
+  addNoteDurationToSession,
 };

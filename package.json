@@ -1,7 +1,7 @@
 {
   "name": "kaoyan-study-tracker",
   "productName": "考研学习进度助手",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "纯本地运行的考研学习进度管理程序（计算机专硕：数学二、英语二、408）",
   "main": "src/main/main.js",
   "author": "kaoyan-tracker",
@@ -45,7 +45,7 @@
     ],
     "asarUnpack": [
       "node_modules/sql.js/dist/sql-wasm.wasm",
-      "src/main/asr_runner.py"
+      "src/main/*.py"
     ],
     "win": {
       "icon": "build/icon.ico",

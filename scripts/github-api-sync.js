@@ -342,7 +342,7 @@ async function main() {
     }
 
     let done = 0;
-    await mapLimit(toUpload, 5, async (f) => {
+    await mapLimit(toUpload, 2, async (f) => {
       await api.request('POST', `https://api.github.com/repos/${owner}/${repoName}/git/blobs`, {
         content: f.buf.toString('base64'),
         encoding: 'base64',
