@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: data:;" />
+  <title>考研学习进度助手</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-layout">
+    <!-- 左侧导航 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">⏱</div>
+        <div>
+          <div class="brand-title">考研学习进度助手</div>
+          <div class="brand-sub">数二 · 英二 · 408 计算机专硕</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-page="today"><span class="nav-icon">📋</span><span>今日计划</span></button>
+        <button class="nav-item" data-page="checkin">
+          <span class="nav-icon">✅</span><span>打卡复盘</span>
+          <span class="nav-dot" id="checkin-dot" title="今日还未打卡" style="display:none"></span>
+        </button>
+        <button class="nav-item" data-page="stats"><span class="nav-icon">📊</span><span>统计分析</span></button>
+        <button class="nav-item" data-page="mistakes">
+          <span class="nav-icon">📕</span><span>错题本</span>
+          <span class="nav-badge" id="mistake-badge" style="display:none">0</span>
+        </button>
+        <button class="nav-item" data-page="videos">
+          <span class="nav-icon">🎬</span><span>视频笔记</span>
+          <span class="nav-badge" id="video-badge" style="display:none">0</span>
+        </button>
+        <button class="nav-item" data-page="phases"><span class="nav-icon">🎯</span><span>阶段计划</span></button>
+        <button class="nav-item" data-page="settings"><span class="nav-icon">⚙️</span><span>设置</span></button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="countdown-card" id="sidebar-countdown">
+          <div class="cd-label">考研初试倒计时</div>
+          <div class="cd-num" id="cd-days">--</div>
+          <div class="cd-sub" id="cd-target">设置目标院校与考试日期</div>
+        </div>
+        <div class="sidebar-mini-row">
+          <span>🔥 连续打卡</span><strong id="sidebar-streak">0 天</strong>
+        </div>
+        <button class="btn btn-outline btn-block btn-sm" id="btn-sidebar-update" title="检查软件新版本，发现新版本可一键自动更新">🔄 检查更新</button>
+        <button class="btn btn-ghost btn-block btn-sm" id="btn-sidebar-tray" title="隐藏窗口到系统托盘，计时和提醒在后台继续">最小化到系统托盘</button>
+      </div>
+    </aside>
+
+    <!-- 主区域 -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title">今日计划</h1>
+          <span class="topbar-sub" id="page-subtitle">按时间表推进，专注当前任务</span>
+        </div>
+        <div class="topbar-right">
+          <span class="pill pill-muted" id="dnd-pill" style="display:none">🔕 免打扰时段中</span>
+          <button class="btn btn-outline btn-sm" id="btn-test-remind-top" title="测试系统桌面通知、提示音和应用内横幅">🔔 测试提醒</button>
+          <button class="btn btn-ghost btn-sm btn-bell" id="btn-notif-drawer" title="查看今日提醒记录">
+            <span>🔔</span><span class="bell-dot" id="bell-dot" style="display:none"></span>
+          </button>
+          <div class="clock-box">
+            <div class="clock-time" id="topbar-clock">--:--:--</div>
+            <div class="clock-date" id="topbar-date">----年--月--日</div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content" id="page-content">
+        <div class="loading-placeholder">正在加载本地数据…</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 应用内右上角提醒横幅（不居中、不遮挡屏幕中心） -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <!-- 通用弹窗容器 -->
+  <div id="modal-root"></div>
+
+  <!-- 通知中心抽屉 -->
+  <div class="drawer-mask" id="drawer-mask" style="display:none">
+    <aside class="drawer" id="drawer">
+      <div class="drawer-header">
+        <strong>🔔 提醒与通知记录</strong>
+        <button class="btn btn-ghost btn-sm" id="btn-close-drawer">关闭</button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- 按依赖顺序加载（file:// 下避免 ES Module CORS 限制） -->
+  <script src="js/sound.js"></script>
+  <script src="js/charts.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/pages/today.js"></script>
+  <script src="js/pages/checkin.js"></script>
+  <script src="js/pages/stats.js"></script>
+  <script src="js/pages/mistakes.js"></script>
+  <script src="js/pages/videos.js"></script>
+  <script src="js/pages/phases.js"></script>
+  <script src="js/pages/settings.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

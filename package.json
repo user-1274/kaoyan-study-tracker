@@ -1,0 +1,79 @@
+{
+  "name": "kaoyan-study-tracker",
+  "productName": "考研学习进度助手",
+  "version": "1.1.0",
+  "description": "纯本地运行的考研学习进度管理程序（计算机专硕：数学二、英语二、408）",
+  "main": "src/main/main.js",
+  "author": "kaoyan-tracker",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "node scripts/launch.js",
+    "test": "node --test tests/*.test.js",
+    "smoke": "node scripts/launch.js --smoke-test --disable-gpu --disable-gpu-sandbox",
+    "icon": "node scripts/generate-icon.js",
+    "dist": "node scripts/build-win.js",
+    "dist:portable": "node scripts/build-win.js portable",
+    "dist:nsis": "node scripts/build-win.js nsis",
+    "pack:dir": "node scripts/build-win.js dir",
+    "github:sync": "node scripts/github-api-sync.js"
+  },
+  "dependencies": {
+    "sql.js": "^1.13.0"
+  },
+  "devDependencies": {
+    "electron": "^39.2.6",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.kaoyan.tracker",
+    "productName": "考研学习进度助手",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "user-1274",
+        "repo": "kaoyan-study-tracker"
+      }
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/sql.js/dist/sql-wasm.wasm",
+      "src/main/asr_runner.py"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "kaoyan-tracker-setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "kaoyan-tracker-portable-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "考研学习进度助手"
+    }
+  }
+}
